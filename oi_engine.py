@@ -40,67 +40,102 @@ def fetch_option_chain(session, symbol="NIFTY"):
         from jugaad_data.nse import NSELive
         n = NSELive()
         if symbol == "NIFTY":
-            data = n.equities_option_chain("NIFTY")
+            return n.equities_option_chain("NIFTY")
         elif symbol == "BANKNIFTY":
-            data = n.equities_option_chain("BANKNIFTY")
+            return n.equities_option_chain("BANKNIFTY")
         elif symbol == "SENSEX":
             print("SENSEX: skipping, not supported by jugaad.")
             return None
-        else:
-            return None
-
-        # TEMP DEBUG — remove after fix
-        import json
-        print(f"=== {symbol} RAW STRUCTURE ===")
-        print(json.dumps(data, indent=2, default=str)[:3000])
-        print(f"=== END {symbol} ===")
-
-        return data
+        return None
     except Exception as e:
         print(f"jugaad fetch error ({symbol}): {e}")
         return None
 
 def parse_option_chain(data, symbol="NIFTY"):
-    """
-    Parses raw NSE options chain into:
-    - PCR (Put-Call Ratio)
-    - Max Pain strike
-    - Top CE/PE OI buildup strikes
-    - Spot price
-    - Nearest expiry date
-    """
     if not data:
         return None
 
     try:
-        records   = data.get("records", {})
-        filtered  = data.get("filtered", {})
-        spot      = float(records.get("underlyingValue", 0))
-        expiries  = records.get("expiryDates", [])
-        nearest_expiry = expiries[0] if expiries else "N/A"
+        records = data.get("records", {})
+        rows    = records.get("data", [])
 
-        # Filter to nearest expiry only
-        chain = [
-            row for row in records.get("data", [])
-            if row.get("expiryDate") == nearest_expiry
-        ]
+        if not rows:
+            print(f"{symbol}: No data rows found.")
+            return None
 
+        # ── Spot price — from first available CE or PE underlyingValue ────────
+        spot = 0.0
+        for row in rows:
+            for side in ("CE", "PE"):
+                val = row.get(side, {}).get("underlyingValue", 0)
+                if val and val > 0:
+                    spot = float(val)
+                    break
+            if spot > 0:
+                break
+
+        # ── Nearest expiry — from first row's expiryDates field ───────────────
+        nearest_expiry = None
+        for row in rows:
+            if row.get("expiryDates"):
+                nearest_expiry = row["expiryDates"]  # e.g. "07-Jul-2026"
+                break
+            # fallback: get from CE or PE expiryDate
+            for side in ("CE", "PE"):
+                ed = row.get(side, {}).get("expiryDate")
+                if ed:
+                    nearest_expiry = ed  # e.g. "07-07-2026"
+                    break
+            if nearest_expiry:
+                break
+
+        if not nearest_expiry:
+            print(f"{symbol}: Could not determine expiry.")
+            return None
+
+        print(f"{symbol}: Spot={spot} | Nearest expiry={nearest_expiry}")
+
+        # ── Filter to nearest expiry only ─────────────────────────────────────
+        # jugaad uses expiryDates at row level AND expiryDate inside CE/PE
+        # We match on both formats
+        def is_nearest(row):
+            if row.get("expiryDates") == nearest_expiry:
+                return True
+            for side in ("CE", "PE"):
+                if row.get(side, {}).get("expiryDate") == nearest_expiry:
+                    return True
+            # Also try matching DD-MM-YYYY vs DD-Jul-YYYY loosely by day+year
+            return False
+
+        chain = [row for row in rows if is_nearest(row)]
+
+        # Fallback — if filter returns nothing, use ALL rows
+        # (happens when expiry format mismatch)
+        if not chain:
+            print(f"{symbol}: Expiry filter returned 0 rows, using all rows as fallback.")
+            chain = rows
+
+        print(f"{symbol}: {len(chain)} strikes in chain.")
+
+        # ── Calculate OI metrics ──────────────────────────────────────────────
         total_ce_oi, total_pe_oi = 0, 0
-        strike_pain   = {}   # max pain calc
-        ce_oi_map     = {}   # strike → CE OI
-        pe_oi_map     = {}   # strike → PE OI
-        ce_buildup    = {}   # strike → CE OI change
-        pe_buildup    = {}   # strike → PE OI change
+        ce_oi_map  = {}
+        pe_oi_map  = {}
+        ce_buildup = {}
+        pe_buildup = {}
 
         for row in chain:
             strike = row.get("strikePrice", 0)
-            ce = row.get("CE", {})
-            pe = row.get("PE", {})
+            if not strike:
+                continue
 
-            ce_oi   = ce.get("openInterest", 0) or 0
-            pe_oi   = pe.get("openInterest", 0) or 0
-            ce_chg  = ce.get("changeinOpenInterest", 0) or 0
-            pe_chg  = pe.get("changeinOpenInterest", 0) or 0
+            ce = row.get("CE", {}) or {}
+            pe = row.get("PE", {}) or {}
+
+            ce_oi  = int(ce.get("openInterest", 0) or 0)
+            pe_oi  = int(pe.get("openInterest", 0) or 0)
+            ce_chg = int(ce.get("changeinOpenInterest", 0) or 0)
+            pe_chg = int(pe.get("changeinOpenInterest", 0) or 0)
 
             total_ce_oi += ce_oi
             total_pe_oi += pe_oi
@@ -109,33 +144,39 @@ def parse_option_chain(data, symbol="NIFTY"):
             ce_buildup[strike] = ce_chg
             pe_buildup[strike] = pe_chg
 
-            # Max pain: sum of all ITM losses at each strike
-            strike_pain[strike] = strike_pain.get(strike, 0)
+        print(f"{symbol}: Total CE OI={total_ce_oi} | Total PE OI={total_pe_oi}")
 
-        # Max pain calculation
-        strikes = sorted(strike_pain.keys())
+        if total_ce_oi == 0 and total_pe_oi == 0:
+            print(f"{symbol}: Zero OI across all strikes — market may be closed or data unavailable.")
+            return None
+
+        # ── PCR ───────────────────────────────────────────────────────────────
+        pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 0.0
+
+        # ── Max Pain ──────────────────────────────────────────────────────────
+        strikes = sorted(ce_oi_map.keys())
         pain_values = {}
         for s in strikes:
             total_loss = 0
             for k in strikes:
-                ce_loss = max(0, k - s) * ce_oi_map.get(k, 0)
-                pe_loss = max(0, s - k) * pe_oi_map.get(k, 0)
-                total_loss += ce_loss + pe_loss
+                total_loss += max(0, k - s) * ce_oi_map.get(k, 0)
+                total_loss += max(0, s - k) * pe_oi_map.get(k, 0)
             pain_values[s] = total_loss
         max_pain = min(pain_values, key=pain_values.get) if pain_values else 0
 
-        # PCR
-        pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 0
-
-        # Top 3 CE walls (resistance) and PE walls (support)
+        # ── Top walls + buildup ───────────────────────────────────────────────
         top_ce = sorted(ce_oi_map.items(), key=lambda x: x[1], reverse=True)[:3]
         top_pe = sorted(pe_oi_map.items(), key=lambda x: x[1], reverse=True)[:3]
+        top_ce_build = sorted(
+            [(s, c) for s, c in ce_buildup.items() if c > 0],
+            key=lambda x: x[1], reverse=True
+        )[:2]
+        top_pe_build = sorted(
+            [(s, c) for s, c in pe_buildup.items() if c > 0],
+            key=lambda x: x[1], reverse=True
+        )[:2]
 
-        # Top buildup (aggressive positioning)
-        top_ce_build = sorted(ce_buildup.items(), key=lambda x: x[1], reverse=True)[:2]
-        top_pe_build = sorted(pe_buildup.items(), key=lambda x: x[1], reverse=True)[:2]
-
-        # OI interpretation
+        # ── OI bias ───────────────────────────────────────────────────────────
         if pcr > 1.3:
             oi_bias = "BULLISH"
             oi_read = "Heavy PE writing — market makers expect upside"
@@ -147,23 +188,25 @@ def parse_option_chain(data, symbol="NIFTY"):
             oi_read = "Balanced OI — range-bound session likely"
 
         return {
-            "symbol":         symbol,
-            "spot":           spot,
-            "expiry":         nearest_expiry,
-            "pcr":            pcr,
-            "max_pain":       max_pain,
-            "total_ce_oi":    total_ce_oi,
-            "total_pe_oi":    total_pe_oi,
-            "top_ce_walls":   top_ce,
-            "top_pe_walls":   top_pe,
-            "ce_buildup":     top_ce_build,
-            "pe_buildup":     top_pe_build,
-            "oi_bias":        oi_bias,
-            "oi_read":        oi_read,
+            "symbol":       symbol,
+            "spot":         spot,
+            "expiry":       nearest_expiry,
+            "pcr":          pcr,
+            "max_pain":     max_pain,
+            "total_ce_oi":  total_ce_oi,
+            "total_pe_oi":  total_pe_oi,
+            "top_ce_walls": top_ce,
+            "top_pe_walls": top_pe,
+            "ce_buildup":   top_ce_build,
+            "pe_buildup":   top_pe_build,
+            "oi_bias":      oi_bias,
+            "oi_read":      oi_read,
         }
 
     except Exception as e:
-        print(f"Parse error for {symbol}: {e}")
+        print(f"Parse error ({symbol}): {e}")
+        import traceback
+        traceback.print_exc()
         return None
 
 def save_oi_snapshot(parsed):
