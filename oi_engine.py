@@ -37,15 +37,25 @@ from jugaad_data.nse import NSELive
 
 def fetch_option_chain(session, symbol="NIFTY"):
     try:
+        from jugaad_data.nse import NSELive
         n = NSELive()
         if symbol == "NIFTY":
-            return n.equities_option_chain("NIFTY")
+            data = n.equities_option_chain("NIFTY")
         elif symbol == "BANKNIFTY":
-            return n.equities_option_chain("BANKNIFTY")
+            data = n.equities_option_chain("BANKNIFTY")
         elif symbol == "SENSEX":
-            # SENSEX is BSE — jugaad doesn't cover it, skip for now
-            print("SENSEX: BSE not supported via jugaad, skipping.")
+            print("SENSEX: skipping, not supported by jugaad.")
             return None
+        else:
+            return None
+
+        # TEMP DEBUG — remove after fix
+        import json
+        print(f"=== {symbol} RAW STRUCTURE ===")
+        print(json.dumps(data, indent=2, default=str)[:3000])
+        print(f"=== END {symbol} ===")
+
+        return data
     except Exception as e:
         print(f"jugaad fetch error ({symbol}): {e}")
         return None
