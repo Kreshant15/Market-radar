@@ -151,8 +151,7 @@ def parse_option_chain(data, symbol="NIFTY"):
             return None
 
         # ── PCR ───────────────────────────────────────────────────────────────
-        pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 0.0
-
+        pcr = round(float(total_pe_oi) / float(total_ce_oi), 2) if total_ce_oi > 0 else 0.0
         # ── Max Pain ──────────────────────────────────────────────────────────
         strikes = sorted(ce_oi_map.keys())
         pain_values = {}
