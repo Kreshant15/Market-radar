@@ -123,6 +123,9 @@ def generate_macro_probabilities(headlines_text):
         "or avoid trading, or specific spread)\n"
         "5. Flag if the event falls on expiry day — extra volatility expected\n"
         "6. Be specific with event names — no vague names like 'Market Event'\n"
+        "7. If event is on expiry day, the pre_event_strategy MUST warn: avoid holding directional "
+"long options (calls/puts) through expiry — theta decay will kill premium even if direction "
+"is right. Prefer spreads or exit before 2 PM.\n"
     )
 
     try:
