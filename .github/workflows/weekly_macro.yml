@@ -1,0 +1,28 @@
+name: Run Weekly Macro Calendar
+
+on:
+  schedule:
+    # Runs at 12:30 UTC (6:00 PM IST) every Sunday (0 = Sunday)
+    - cron: '30 12 * * 0'
+  workflow_dispatch: 
+
+jobs:
+  run-calendar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v3
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+
+      - name: Install Dependencies
+        run: |
+          pip install requests python-dotenv
+
+      - name: Deploy Weekly Bulletin
+        env:
+          DISCORD_WEBHOOK_MONTHLY_CALENDAR: ${{ secrets.DISCORD_WEBHOOK_MONTHLY_CALENDAR }}
+        run: python weekly_calendar.py
