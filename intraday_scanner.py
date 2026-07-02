@@ -14,13 +14,13 @@ DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK_INTRADAY")
 
 TICKERS = [
     "RELIANCE.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS", "TCS.NS",
-    "ITC.NS",      "SBIN.NS",     "TATAMOTORS.NS","ZOMATO.NS","TATASTEEL.NS",
-    "AXISBANK.NS", "KOTAKBANK.NS","LT.NS",         "BHARTIARTL.NS",
-    "M%26M.NS",    # M&M — ampersand must be URL-encoded for Yahoo Finance
+    "ITC.NS",      "SBIN.NS",     "TATASTEEL.NS", "AXISBANK.NS",
+    "KOTAKBANK.NS","LT.NS",       "BHARTIARTL.NS","M%26M.NS",
+    "ADANIENT.NS", "WIPRO.NS",    # replaced TATAMOTORS + ZOMATO
 ]
 
 # Only scan after market has enough candles to be meaningful
-MINIMUM_CANDLES = 12  # ~1 hour of 5m data
+MINIMUM_CANDLES = 15  # ~75 mins of 5m data
 
 class ScalpSetup(BaseModel):
     ticker:       str = Field(description="Stock ticker e.g. RELIANCE.NS")
