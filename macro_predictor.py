@@ -22,6 +22,9 @@ class MacroEvent(BaseModel):
     outcome_prob_3:     str = Field(description="Tertiary outcome and probability e.g. 'Rate Hike: 10%'")
     historical_bullish: str = Field(description="% chance market reacts bullishly based on past years")
     historical_bearish: str = Field(description="% chance market reacts bearishly based on past years")
+    nifty_impact:       str = Field(description="Expected Nifty 50 move in points for each scenario e.g. 'Strong print → -150 to -200 pts gap down. Weak print → +100 to +150 pts relief rally.'")
+    pre_event_strategy: str = Field(description="Specific F&O strategy to consider BEFORE the event e.g. 'Buy Nifty straddle at 24000 strike, expiry this week. Avoid directional bets.'")
+    is_expiry_day:      bool = Field(description="True if this event falls on a weekly or monthly F&O expiry day")
     fii_dii_context:    str = Field(description="Brief note on FII/DII or global whale positioning")
     analysis:           str = Field(description="1-2 sentences on what to expect")
 
@@ -44,7 +47,6 @@ def get_db():
     return conn, cursor
 
 def was_recently_alerted(cursor, event_name):
-    """Block re-alerting the same macro event within 20 hours."""
     cutoff = datetime.now() - timedelta(hours=20)
     cursor.execute(
         "SELECT 1 FROM macro_alerts WHERE event_name = %s AND timestamp > %s",
@@ -56,7 +58,6 @@ def log_macro_alert(conn, cursor, event_name):
     cursor.execute(
         "INSERT INTO macro_alerts (event_name) VALUES (%s)", (event_name,)
     )
-    # Keep table lean — only last 100 rows
     cursor.execute("""
         DELETE FROM macro_alerts WHERE id IN (
             SELECT id FROM macro_alerts ORDER BY timestamp DESC OFFSET 100
@@ -77,12 +78,18 @@ def fetch_macro_previews():
 
     headlines = []
     for query, region in queries:
-        url  = f"https://news.google.com/rss/search?q={query.replace(' ', '+')}&hl={region}"
-        feed = feedparser.parse(url)
-        headlines.extend([e.title for e in feed.entries[:6]])
+        try:
+            url  = f"https://news.google.com/rss/search?q={query.replace(' ', '+')}&hl={region}"
+            feed = feedparser.parse(url)
+            headlines.extend([e.title for e in feed.entries[:6]])
+        except Exception as e:
+            print(f"Feed error: {e}")
 
-    coindesk = feedparser.parse("https://www.coindesk.com/arc/outboundfeeds/rss/")
-    headlines.extend([e.title for e in coindesk.entries[:4]])
+    try:
+        coindesk = feedparser.parse("https://www.coindesk.com/arc/outboundfeeds/rss/")
+        headlines.extend([e.title for e in coindesk.entries[:4]])
+    except Exception:
+        pass
 
     return "\n".join(list(set(headlines)))
 
@@ -91,15 +98,31 @@ def generate_macro_probabilities(headlines_text):
     if not headlines_text:
         return None
 
-    client = genai.Client()
+    client  = genai.Client()
+    now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+
+    # Figure out this week's expiry days for context
+    # NSE weekly expiry = Thursday, BSE/Sensex = Friday
+    days_until_thursday = (3 - now_ist.weekday()) % 7
+    days_until_friday   = (4 - now_ist.weekday()) % 7
+    thursday_date = (now_ist + timedelta(days=days_until_thursday)).strftime("%d %b")
+    friday_date   = (now_ist + timedelta(days=days_until_friday)).strftime("%d %b")
+
     prompt = (
-        "You are an Elite Quantitative Macro Analyst for an Indian Hedge Fund.\n"
-        f"Today is {datetime.now(ZoneInfo('Asia/Kolkata')).strftime('%A, %d %B %Y')}.\n\n"
+        f"You are an Elite Quantitative Macro Analyst for an Indian Hedge Fund.\n"
+        f"Today is {now_ist.strftime('%A, %d %B %Y')}.\n"
+        f"This week's NSE expiry is Thursday {thursday_date}. BSE/Sensex expiry is Friday {friday_date}.\n\n"
         f"Review these headlines:\n{headlines_text}\n\n"
         "Identify MAJOR macroeconomic events in the next 1-4 days "
-        "(US Fed, RBI, CPI, NFP, GDP, Crude Oil, FII data, Geopolitics, major Crypto events).\n"
-        "Estimate exact outcome probabilities from market consensus and historical win rates.\n"
-        "Be specific with event names — avoid vague names like 'Market Event'."
+        "(US Fed, RBI, CPI, NFP, GDP, Crude Oil, FII data, Geopolitics, major Crypto events).\n\n"
+        "For each event you find:\n"
+        "1. Estimate exact outcome probabilities from market consensus\n"
+        "2. Calculate historical Bullish/Bearish win rate for Indian markets\n"
+        "3. Give specific Nifty 50 point move expectation for each scenario\n"
+        "4. Suggest a specific pre-event F&O strategy (straddle/strangle before event, "
+        "or avoid trading, or specific spread)\n"
+        "5. Flag if the event falls on expiry day — extra volatility expected\n"
+        "6. Be specific with event names — no vague names like 'Market Event'\n"
     )
 
     try:
@@ -119,38 +142,74 @@ def generate_macro_probabilities(headlines_text):
 
 # ── SEND ──────────────────────────────────────────────────────────────────────
 def send_macro_alert(event):
-    now_ist = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")
+    now_ist      = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")
+    is_expiry    = event.get("is_expiry_day", False)
+    expiry_badge = "⚡ **EXPIRY DAY EVENT — Extra volatility expected**\n\n" if is_expiry else ""
+
+    # Validate all field values — Discord rejects empty strings
+    def safe(val, fallback="N/A"):
+        v = event.get(val, fallback)
+        return v if v and str(v).strip() else fallback
+
+    fields = [
+        {
+            "name":  "📊 Outcome Probabilities",
+            "value": (
+                f"1️⃣ {safe('outcome_prob_1')}\n"
+                f"2️⃣ {safe('outcome_prob_2')}\n"
+                f"3️⃣ {safe('outcome_prob_3')}"
+            ),
+            "inline": False
+        },
+        {
+            "name":  "📈 Historical Market Reaction",
+            "value": (
+                f"🟩 **Bullish:** {safe('historical_bullish')}\n"
+                f"🟥 **Bearish:** {safe('historical_bearish')}"
+            ),
+            "inline": False
+        },
+        {
+            "name":  "🇮🇳 Nifty Impact Scenarios",
+            "value": safe("nifty_impact"),
+            "inline": False
+        },
+        {
+            "name":  "⚡ Pre-Event F&O Strategy",
+            "value": safe("pre_event_strategy"),
+            "inline": False
+        },
+        {
+            "name":  "💼 Whales / FII Positioning",
+            "value": safe("fii_dii_context"),
+            "inline": False
+        },
+        {
+            "name":  "🧠 AI Quant Analysis",
+            "value": safe("analysis"),
+            "inline": False
+        },
+    ]
+
     embed = {
-        "title":       f"🔮 Advance Warning · {event.get('event_name')}",
-        "description": f"**Timing:** {event.get('days_away')}\n*Institutional predictive model activated.*",
+        "title":       f"🔮 Advance Warning · {safe('event_name', 'Unknown Event')}",
+        "description": f"{expiry_badge}**Timing:** {safe('days_away')}\n*Institutional predictive model activated.*",
         "color":       10181046,
-        "fields": [
-            {
-                "name":  "📊 Outcome Probabilities",
-                "value": (
-                    f"1️⃣ {event.get('outcome_prob_1')}\n"
-                    f"2️⃣ {event.get('outcome_prob_2')}\n"
-                    f"3️⃣ {event.get('outcome_prob_3')}"
-                ),
-                "inline": False
-            },
-            {
-                "name":  "📈 Historical Market Reaction",
-                "value": (
-                    f"🟩 **Bullish:** {event.get('historical_bullish')}\n"
-                    f"🟥 **Bearish:** {event.get('historical_bearish')}"
-                ),
-                "inline": False
-            },
-            {"name": "💼 Whales / FII Positioning", "value": event.get("fii_dii_context", "N/A"), "inline": False},
-            {"name": "🧠 AI Quant Analysis",         "value": event.get("analysis", "N/A"),         "inline": False},
-        ],
-        "footer": {"text": f"Bade Sahab · Quant Desk · {now_ist}"}
+        "fields":      fields,
+        "footer":      {"text": f"Bade Sahab · Quant Desk · {now_ist}"}
     }
 
     try:
-        requests.post(DISCORD_WEBHOOK_MACRO, json={"embeds": [embed]}, timeout=10)
-        print(f"Macro alert sent: {event.get('event_name')}")
+        r = requests.post(
+            DISCORD_WEBHOOK_MACRO,
+            data=json.dumps({"embeds": [embed]}),
+            headers={"Content-Type": "application/json"},
+            timeout=10
+        )
+        if r.status_code in (200, 204):
+            print(f"Macro alert sent: {safe('event_name')}")
+        else:
+            print(f"Discord error {r.status_code}: {r.text}")
     except Exception as e:
         print(f"Discord send failed: {e}")
 

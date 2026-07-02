@@ -123,6 +123,8 @@ Rules:
 - Be specific: exact strikes, exact expiry, estimated premium
 - Keep reasoning tight — 2-3 sentences max
 - key_risk must be ONE specific price level that invalidates the trade
+- NEVER recommend naked short strangles or short straddles — unlimited loss risk for retail traders
+- Prefer defined-risk spreads: Iron Condor over Short Strangle, Bull/Bear spreads over naked options
 """
 
 def generate_fo_recommendations(oi_data_list, events):
