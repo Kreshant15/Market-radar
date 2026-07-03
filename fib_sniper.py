@@ -20,7 +20,7 @@ WATCHLIST = [
 EMA_PERIOD    = 200
 COOLDOWN_MINS = 60
 
-def was_recently_alerted(cursor, ticker):
+def was_recently_alerted(cursor, ticker, direction):
     cutoff = datetime.now() - timedelta(minutes=COOLDOWN_MINS)
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS fib_alerts (
@@ -31,8 +31,8 @@ def was_recently_alerted(cursor, ticker):
         )
     """)
     cursor.execute(
-        "SELECT 1 FROM fib_alerts WHERE ticker = %s AND timestamp > %s",
-        (ticker, cutoff)
+        "SELECT 1 FROM fib_alerts WHERE ticker = %s AND direction = %s AND timestamp > %s",
+        (ticker, direction, cutoff)
     )
     return cursor.fetchone() is not None
 
@@ -226,8 +226,8 @@ def main():
         setup  = calculate_setup(ticker)
 
         if setup:
-            if was_recently_alerted(cursor, ticker):
-                print(f"{item['name']}: Golden Pocket active but cooldown in effect.")
+            if was_recently_alerted(cursor, ticker, setup["direction"]):
+                print(f"{item['name']}: {setup['direction']} Golden Pocket active but cooldown in effect.")
                 continue
             send_alert(item, setup)
             log_alert(conn, cursor, ticker, setup["direction"])
