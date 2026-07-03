@@ -45,42 +45,38 @@ def fetch_accurate_macro_data():
         print(f"Failed to fetch Forex Factory data: {e}")
         return []
 
-def build_monospace_table(events):
+def build_mobile_friendly_list(events):
     """
-    Constructs a perfectly aligned ASCII table for Discord markdown presentation.
+    Constructs a clean, vertically stacked list that looks perfect on mobile phones.
     """
     if not events:
-        return "```\nNo Tier-1 US Macro events scheduled for this week.```"
+        return "No Tier-1 High Impact events scheduled for this week."
 
-    table = "Date         | Time (IST) | Event                         | Impact\n"
-    table += "-------------+------------+-------------------------------+---------\n"
+    formatted_text = ""
     
     for ev in events:
-        date = ev['date'].ljust(12)
-        time_ist = ev['time_ist'].ljust(10)
+        date = ev.get('date', 'Unknown Date')
+        time_ist = ev.get('time_ist', 'Unknown Time')
+        name = ev.get('event_name', 'Unknown Event')
         
-        name = ev['event_name']
-        if len(name) > 29:
-            name = name[:26] + "..."
-        name = name.ljust(29)
+        # Use a red circle for Tier-1 impact
+        formatted_text += f"🔴 **{date} · {time_ist}**\n"
+        formatted_text += f"↳ {name}\n\n"
         
-        table += f"{date} | {time_ist} | {name} | 🔴🔴🔴🔴🔴\n"
-        
-    return f"```\n{table}```"
+    return formatted_text
 
 def send_weekly_bulletin():
     print("Generating 100% Accurate Weekly Macro Radar...")
     events = fetch_accurate_macro_data()
-    ascii_table = build_monospace_table(events)
-    
+    mobile_list = build_mobile_friendly_list(events)    
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
     
     embed = {
-        "title": f"🗓️ Institutional Macro Radar · Week of {now.strftime('%d %b %Y')}",
+        "title": f"🗓️ Institutional Macro Radar",
         "description": (
             f"Here are the highest-impact volatility catalysts scheduled for this week. "
             f"Data is pulled directly from institutional feeds (0% AI Hallucination Risk).\n\n"
-            f"{ascii_table}"
+            f"{mobile_list}"
         ),
         "color": 10181046,
         "fields": [
