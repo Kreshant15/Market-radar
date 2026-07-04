@@ -12,9 +12,9 @@ DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK_INTRADAY")
 DB_URL          = os.getenv("DATABASE_URL")
 
 WATCHLIST = [
-    {"ticker": "^NSEI",    "name": "Nifty 50",         "currency": "₹"},
-    {"ticker": "^NSEBANK", "name": "Bank Nifty",        "currency": "₹"},
-    {"ticker": "BTC-USD",  "name": "Bitcoin",           "currency": "$"},
+    {"ticker": "^NSEI",    "name": "Nifty 50",    "currency": "₹"},
+    {"ticker": "^NSEBANK", "name": "Bank Nifty",   "currency": "₹"},
+    {"ticker": "^BSESN",   "name": "Sensex",       "currency": "₹"},
 ]
 
 EMA_PERIOD    = 200
@@ -57,39 +57,35 @@ def detect_smc_metrics(df, direction, swing_high, swing_low):
         return "None Detected", "None Detected", "None Detected"
 
     # 1. FAIR VALUE GAP (FVG) DETECTION (3-candle imbalance pattern)
-    # Bullish FVG: Low of candle[i] > High of candle[i-2]
-    # Bearish FVG: High of candle[i] < Low of candle[i-2]
     fvg_status = "No Active FVG Imbalance"
-    c0 = df.iloc[-3] # Candle 1
-    c1 = df.iloc[-2] # Candle 2 (The gap/aggressive candle)
-    c2 = df.iloc[-1] # Candle 3
-    
+    c0 = df.iloc[-3]
+    c1 = df.iloc[-2]
+    c2 = df.iloc[-1]
+
     if direction == "BULLISH" and float(c2["Low"]) > float(c0["High"]):
         fvg_status = f"🟢 Bullish FVG Open ({float(c0['High']):,.2f} - {float(c2['Low']):,.2f})"
     elif direction == "BEARISH" and float(c2["High"]) < float(c0["Low"]):
         fvg_status = f"🔴 Bearish FVG Open ({float(c2['High']):,.2f} - {float(c0['Low']):,.2f})"
 
-    # 2. LIQUIDITY SWEEP DETECTION (Wick pierces major swing level but candle closes back inside)
+    # 2. LIQUIDITY SWEEP DETECTION
     sweep_status = "No Clean Sweep Detected"
     recent_candles = df.tail(5)
-    
+
     if direction == "BULLISH":
-        # Did any recent candle wick below the major swing low but close above it?
         for _, candle in recent_candles.iterrows():
             if float(candle["Low"]) < swing_low and float(candle["Close"]) > swing_low:
                 sweep_status = f"✅ Liquidity Swept below swing low ({swing_low:,.2f})"
                 break
     elif direction == "BEARISH":
-        # Did any recent candle wick above the major swing high but close below it?
         for _, candle in recent_candles.iterrows():
             if float(candle["High"]) > swing_high and float(candle["Close"]) < swing_high:
                 sweep_status = f"✅ Liquidity Swept above swing high ({swing_high:,.2f})"
                 break
 
-    # 3. BREAK OF STRUCTURE (BOS) DETECTION (Body closure breaking recent intermediate micro high/low)
+    # 3. BREAK OF STRUCTURE (BOS) DETECTION
     bos_status = "Structure Intact"
-    micro_df = df.tail(15) # look at recent micro structure
-    
+    micro_df = df.tail(15)
+
     if direction == "BULLISH":
         recent_minor_high = micro_df.iloc[:-2]["High"].max()
         if float(c2["Close"]) > recent_minor_high:
@@ -195,11 +191,8 @@ def send_alert(item, setup):
             {"name": "🟡 Entry Zone",       "value": f"{c}{setup['zone_low']:,.2f} – {c}{setup['zone_high']:,.2f}", "inline": True},
             {"name": "🎯 Target (1:2 R:R)", "value": f"{c}{target:,.2f}",   "inline": True},
             {"name": "🛑 Stop Loss",        "value": f"{c}{setup['sl']:,.2f} (78.6% level)", "inline": True},
-            
-            # 👇 NEW SMC/ICT BLOCK CONTEXT FIELDS
             {"name": "🛡️ SMC Order Flow",   "value": f"**Liquidity Sweep:** {setup['sweep']}\n**Break of Structure:** {setup['bos']}", "inline": False},
             {"name": "📊 Fair Value Gap",   "value": setup["fvg"], "inline": False},
-            
             {"name": "📐 Swing Range",      "value": f"H: {c}{setup['swing_high']:,.2f}  ·  L: {c}{setup['swing_low']:,.2f}", "inline": False},
             {"name": "📌 Logic",           "value": "Price pulled into the 61.8–68% value area. Cross-referencing SMC validation metrics above before market execution.", "inline": False},
         ],
@@ -214,8 +207,16 @@ def send_alert(item, setup):
 
 def main():
     ist = ZoneInfo("Asia/Kolkata")
-    if datetime.now(ist).weekday() >= 5:
+    now_ist = datetime.now(ist)
+
+    if now_ist.weekday() >= 5:
         print("Weekend — Fib Sniper skipped.")
+        return
+
+    market_open  = now_ist.replace(hour=9,  minute=15, second=0, microsecond=0)
+    market_close = now_ist.replace(hour=15, minute=30, second=0, microsecond=0)
+    if not (market_open <= now_ist <= market_close):
+        print(f"Outside market hours ({now_ist.strftime('%H:%M')} IST) — Fib Sniper skipped.")
         return
 
     conn   = psycopg2.connect(DB_URL)
