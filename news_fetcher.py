@@ -24,21 +24,23 @@ def fetch_top_headlines():
         # 7. Yahoo Finance Global
         "https://finance.yahoo.com/news/rssindex",
 
-        # 8. Reuters World News — catches geopolitical events fastest
-        "https://feeds.reuters.com/reuters/worldNews",
+        # 8. Reuters world news, via Google News — feeds.reuters.com was shut down
+        # by Reuters back in 2020 and was returning nothing. This routes the
+        # same Reuters-sourced content through Google News' RSS instead.
+        "https://news.google.com/rss/search?q=when:6h+allinurl:reuters.com&hl=en-US&gl=US&ceid=US:en",
 
         # 9. BBC News World — backup geopolitical wire
         "http://feeds.bbci.co.uk/news/world/rss.xml",
 
-        # 10. CoinDesk
-        "https://www.coindesk.com/arc/outboundfeeds/rss/"
+        # Note: CoinDesk/crypto feed removed — Bade Sahab is India F&O focused
+        # (Nifty/BankNifty/Sensex only), crypto headlines were out of scope.
     ]
 
     headlines = []
     for url in rss_urls:
         try:
             feed = feedparser.parse(url)
-            # Geo feeds (Reuters/BBC) get top 5, others get top 3
+            # Geo/Reuters/BBC feeds get top 5, others get top 3
             limit = 5 if any(x in url for x in ["reuters", "bbc", "Iran", "Russia"]) else 3
             for entry in feed.entries[:limit]:
                 if entry.title not in headlines:

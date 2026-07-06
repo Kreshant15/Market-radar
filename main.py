@@ -205,9 +205,14 @@ def send_discord_alert(headline, data, nifty_spot, banknifty_spot, vix_level, ta
 
     signal_line = f"{dir_icon} **{nifty_dir}** · {prob} probability · `{strategy}`"
 
+    # NOTE: changed from ">>> {headline}" (blockquote, reads like the headline
+    # IS the subject of the strategy) to an explicit "Source:" label — this
+    # matters most for cross-asset headlines (e.g. a gold/silver headline
+    # driving a Nifty options call via a Fed-easing read-through), where the
+    # blockquote made it look like the strategy was about the wrong asset.
     embed = {
         "title":       event_name,
-        "description": f"{signal_line}\n>>> {headline}",
+        "description": f"{signal_line}\n*Source: {headline}*",
         "color":       color,
         "fields":      []
     }
@@ -235,7 +240,13 @@ def send_discord_alert(headline, data, nifty_spot, banknifty_spot, vix_level, ta
         macro_val = ""
         if actual   != 'N/A': macro_val += f"**Actual:** {actual}\n"
         if forecast != 'N/A': macro_val += f"**Forecast:** {forecast}\n"
-        if rate_imp not in ('N/A', 'NEUTRAL'): macro_val += f"**CB Impact:** {rate_imp}"
+        # NOTE: relabeled from "CB Impact" to "Policy Signal" — this field
+        # answers "does this move central bank policy," which is a DIFFERENT
+        # question from nifty_direction ("does this move Nifty"). The two can
+        # legitimately disagree (e.g. a small Rupee dip can be bearish for
+        # Nifty while being irrelevant to RBI policy) — the old label made
+        # that look like a contradiction when it wasn't one.
+        if rate_imp not in ('N/A', 'NEUTRAL'): macro_val += f"**Policy Signal:** {rate_imp}"
         embed["fields"].append({
             "name": "📊 Macro Data", "value": macro_val.strip(), "inline": False
         })
@@ -270,8 +281,6 @@ def send_discord_alert(headline, data, nifty_spot, banknifty_spot, vix_level, ta
         "text": f"Bade Sahab • {region_tag} • {datetime.now(ZoneInfo('Asia/Kolkata')).strftime('%d %b %Y, %I:%M %p IST')}"
     }
 
-    # Chart — one call, URL-based, no file attachment
-
     # Webhook routing
     target_webhook = {
         "GLOBAL":      WEBHOOK_GLOBAL,
@@ -299,7 +308,7 @@ def send_discord_alert(headline, data, nifty_spot, banknifty_spot, vix_level, ta
         r = requests.post(target_webhook, json={"embeds": [embed]}, timeout=10)
         print(f"Alert sent: {event_name} → {region} | HTTP {r.status_code}")
         if r.status_code not in (200, 204):
-            print(f"Discord error body: {r.text}")  # ← this will show exact reason
+            print(f"Discord error body: {r.text}")
     except Exception as exc:
         print(f"Failed to send alert: {exc}")
 

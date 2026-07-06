@@ -115,7 +115,9 @@ def analyze_and_alert_trap(conn, cursor, event_data, current_nifty, current_vix)
                     "name":  "📊 Signal vs Reality",
                     "value": (
                         f"Predicted: **{direction}**\n"
-                        f"Actual Move: **{move_str}**\n"
+                        # Added entry-spot context so "104 pts" has a clear reference
+                        # point instead of leaving the reader to guess "from where?"
+                        f"Actual Move: **{move_str}** (vs. entry ₹{entry_nifty:,.0f} → now ₹{current_nifty:,.0f})\n"
                         f"VIX Δ: **{vix_change:+.2f}**"
                     ),
                     "inline": True

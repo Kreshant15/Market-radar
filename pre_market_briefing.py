@@ -1,8 +1,8 @@
 import os
+import re
 import json
 import psycopg2
 import requests
-import re
 import time
 import yfinance as yf
 from datetime import datetime, timedelta
@@ -66,17 +66,17 @@ def fetch_global_cues():
     return cues
 
 def score_global_sentiment(cues):
-    """Quick bull/bear score from global cues to drive verdict color."""
+    """Fallback bull/bear score from global cues — only used if Gemini's own
+    BIAS line can't be parsed out of the briefing text."""
     bull, bear = 0, 0
     for name, d in cues.items():
         if d["bullish"] is None:
             continue
-        # Crude up = slightly bearish for India; USD/INR up = bearish for India
         if name in ("Brent Crude", "USD/INR"):
             if d["bullish"]: bear += 1
             else: bull += 1
         elif name == "India VIX":
-            if d["bullish"]: bear += 1  # VIX rising = fear
+            if d["bullish"]: bear += 1
             else: bull += 1
         else:
             if d["bullish"]: bull += 1
@@ -84,6 +84,30 @@ def score_global_sentiment(cues):
     if bull > bear + 1: return "BULLISH", 5763719
     if bear > bull + 1: return "BEARISH", 15548997
     return "NEUTRAL", 16744192
+
+def extract_bias_from_briefing(briefing_text):
+    """
+    Single source of truth for sentiment: pull the BIAS line straight out of
+    Gemini's own generated text instead of computing sentiment separately.
+    This guarantees the header badge and the briefing body can never disagree,
+    since they now both come from the same judgment call.
+
+    Returns (sentiment, color) or (None, None) if parsing fails.
+    """
+    if not briefing_text:
+        return None, None
+
+    match = re.search(r"\*\*BIAS:\*\*\s*(BULLISH|BEARISH|SIDEWAYS)", briefing_text, re.IGNORECASE)
+    if not match:
+        return None, None
+
+    bias = match.group(1).upper()
+    if bias == "BULLISH":
+        return "BULLISH", 5763719
+    elif bias == "BEARISH":
+        return "BEARISH", 15548997
+    else:
+        return "SIDEWAYS", 16744192
 
 def generate_briefing(events, cues):
     client = genai.Client()
@@ -120,6 +144,10 @@ Generate a crisp, professional morning briefing in EXACTLY this structure:
 **STRATEGY:** [Specific options play — e.g. "Sell 24200 CE if Nifty opens below 24100, target 24000, SL 24250"]
 
 **BIAS:** [BULLISH / BEARISH / SIDEWAYS with one-line reasoning]
+
+IMPORTANT: The BIAS you choose MUST be consistent with your OPEN CALL and STRATEGY above —
+if your open call and strategy are bearish, your BIAS must be BEARISH, not BULLISH. Do not
+contradict yourself across sections.
 
 Keep total response under 300 words. Be direct. No fluff."""
 
@@ -181,10 +209,17 @@ def main():
     print(f"Pre-Market Engine starting — {datetime.now().strftime('%H:%M:%S')}")
     cues      = fetch_global_cues()
     events    = fetch_overnight_events()
-    sentiment, color = score_global_sentiment(cues)
     briefing  = generate_briefing(events, cues)
 
-    print(f"Global sentiment scored: {sentiment}")
+    # Single source of truth: try to pull BIAS out of Gemini's own text first.
+    # Only fall back to the mechanical cue-scoring if that parsing fails
+    # (e.g. Gemini's response was malformed or the API call errored out).
+    sentiment, color = extract_bias_from_briefing(briefing)
+    if sentiment is None:
+        print("Could not parse BIAS from briefing — falling back to cue-based scoring.")
+        sentiment, color = score_global_sentiment(cues)
+
+    print(f"Sentiment for this briefing: {sentiment}")
     send_discord_briefing(briefing, cues, sentiment, color)
     print("Done.")
 
