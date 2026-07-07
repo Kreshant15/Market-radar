@@ -11,16 +11,38 @@ load_dotenv()
 DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK_INTRADAY")
 DB_URL          = os.getenv("DATABASE_URL")
 
+# "market": "INDIA" items only get checked during NSE/BSE trading hours.
+# "market": "GLOBAL" items are checked on every single run, 24/7.
+# "hours_per_day" sizes the swing lookback window correctly — an Indian index
+# only accumulates ~6.25 trading hours/day, crypto trades a full 24, and gold
+# futures trade close to 23 (with a short daily break).
 WATCHLIST = [
-    {"ticker": "^NSEI",    "name": "Nifty 50",    "currency": "₹"},
-    {"ticker": "^NSEBANK", "name": "Bank Nifty",   "currency": "₹"},
-    {"ticker": "^BSESN",   "name": "Sensex",       "currency": "₹"},
+    {"ticker": "^NSEI",    "name": "Nifty 50",  "currency": "₹", "market": "INDIA",  "hours_per_day": 6.25},
+    {"ticker": "^NSEBANK", "name": "Bank Nifty", "currency": "₹", "market": "INDIA",  "hours_per_day": 6.25},
+    {"ticker": "^BSESN",   "name": "Sensex",     "currency": "₹", "market": "INDIA",  "hours_per_day": 6.25},
+    {"ticker": "GC=F",     "name": "Gold",       "currency": "$", "market": "GLOBAL", "hours_per_day": 23},
+    {"ticker": "BTC-USD",  "name": "Bitcoin",    "currency": "$", "market": "GLOBAL", "hours_per_day": 24},
+    {"ticker": "ETH-USD",  "name": "Ethereum",   "currency": "$", "market": "GLOBAL", "hours_per_day": 24},
 ]
 
+TIMEFRAMES    = ["5m", "15m"]
 EMA_PERIOD    = 200
 COOLDOWN_MINS = 60
 
-def was_recently_alerted(cursor, ticker, direction):
+def is_india_market_hours():
+    ist = ZoneInfo("Asia/Kolkata")
+    now = datetime.now(ist)
+    if now.weekday() >= 5:
+        return False
+    market_open  = now.replace(hour=9,  minute=15, second=0, microsecond=0)
+    market_close = now.replace(hour=15, minute=30, second=0, microsecond=0)
+    return market_open <= now <= market_close
+
+def get_candles_per_day(interval, hours_per_day):
+    minutes = int(interval.rstrip("m"))
+    return max(1, int((hours_per_day * 60) / minutes))
+
+def was_recently_alerted(cursor, cooldown_key, direction):
     cutoff = datetime.now() - timedelta(minutes=COOLDOWN_MINS)
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS fib_alerts (
@@ -32,21 +54,21 @@ def was_recently_alerted(cursor, ticker, direction):
     """)
     cursor.execute(
         "SELECT 1 FROM fib_alerts WHERE ticker = %s AND direction = %s AND timestamp > %s",
-        (ticker, direction, cutoff)
+        (cooldown_key, direction, cutoff)
     )
     return cursor.fetchone() is not None
 
-def log_alert(conn, cursor, ticker, direction):
+def log_alert(conn, cursor, cooldown_key, direction):
     cursor.execute(
         "INSERT INTO fib_alerts (ticker, direction) VALUES (%s, %s)",
-        (ticker, direction)
+        (cooldown_key, direction)
     )
     cursor.execute("""
         DELETE FROM fib_alerts WHERE id IN (
             SELECT id FROM fib_alerts WHERE ticker = %s
             ORDER BY timestamp DESC OFFSET 50
         )
-    """, (ticker,))
+    """, (cooldown_key,))
     conn.commit()
 
 def detect_smc_metrics(df, direction, swing_high, swing_low):
@@ -56,7 +78,6 @@ def detect_smc_metrics(df, direction, swing_high, swing_low):
     if len(df) < 5:
         return "None Detected", "None Detected", "None Detected"
 
-    # 1. FAIR VALUE GAP (FVG) DETECTION (3-candle imbalance pattern)
     fvg_status = "No Active FVG Imbalance"
     c0 = df.iloc[-3]
     c1 = df.iloc[-2]
@@ -67,7 +88,6 @@ def detect_smc_metrics(df, direction, swing_high, swing_low):
     elif direction == "BEARISH" and float(c2["High"]) < float(c0["Low"]):
         fvg_status = f"🔴 Bearish FVG Open ({float(c2['High']):,.2f} - {float(c0['Low']):,.2f})"
 
-    # 2. LIQUIDITY SWEEP DETECTION
     sweep_status = "No Clean Sweep Detected"
     recent_candles = df.tail(5)
 
@@ -82,7 +102,6 @@ def detect_smc_metrics(df, direction, swing_high, swing_low):
                 sweep_status = f"✅ Liquidity Swept above swing high ({swing_high:,.2f})"
                 break
 
-    # 3. BREAK OF STRUCTURE (BOS) DETECTION
     bos_status = "Structure Intact"
     micro_df = df.tail(15)
 
@@ -97,15 +116,15 @@ def detect_smc_metrics(df, direction, swing_high, swing_low):
 
     return fvg_status, sweep_status, bos_status
 
-def calculate_setup(ticker):
+def calculate_setup(ticker, interval, hours_per_day):
     try:
-        df = yf.Ticker(ticker).history(period="15d", interval="15m")
+        df = yf.Ticker(ticker).history(period="15d", interval=interval)
         if df.empty or len(df) < EMA_PERIOD:
             return None
 
         df["EMA_200"] = df["Close"].ewm(span=EMA_PERIOD, adjust=False).mean()
 
-        candles_per_day = 26
+        candles_per_day = get_candles_per_day(interval, hours_per_day)
         recent_df   = df.tail(candles_per_day * 3)
         swing_high  = float(recent_df["High"].max())
         swing_low   = float(recent_df["Low"].min())
@@ -169,10 +188,10 @@ def calculate_setup(ticker):
         return setup
 
     except Exception as e:
-        print(f"Fib calc error ({ticker}): {e}")
+        print(f"Fib calc error ({ticker}, {interval}): {e}")
         return None
 
-def send_alert(item, setup):
+def send_alert(item, setup, interval):
     c  = item["currency"]
     now_ist = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")
 
@@ -181,7 +200,7 @@ def send_alert(item, setup):
     target    = entry_mid + (sl_dist * 2) if setup["direction"] == "BULLISH" else entry_mid - (sl_dist * 2)
 
     embed = {
-        "title":       f"🎯 Fib Sniper · {item['name']}",
+        "title":       f"🎯 Fib Sniper · {item['name']} ({interval})",
         "description": (
             f"**{setup['action']}** · 0.618–0.68 Golden Pocket + 200 EMA confluence\n"
             f"Spot: **{c}{setup['spot']:,.2f}** · 200 EMA: **{c}{setup['ema']:,.2f}**"
@@ -194,46 +213,41 @@ def send_alert(item, setup):
             {"name": "🛡️ SMC Order Flow",   "value": f"**Liquidity Sweep:** {setup['sweep']}\n**Break of Structure:** {setup['bos']}", "inline": False},
             {"name": "📊 Fair Value Gap",   "value": setup["fvg"], "inline": False},
             {"name": "📐 Swing Range",      "value": f"H: {c}{setup['swing_high']:,.2f}  ·  L: {c}{setup['swing_low']:,.2f}", "inline": False},
-            {"name": "📌 Logic",           "value": "Price pulled into the 61.8–68% value area. Cross-referencing SMC validation metrics above before market execution.", "inline": False},
+            {"name": "📌 Logic",           "value": f"Price pulled into the 61.8–68% value area on the {interval} chart. Cross-referencing SMC validation metrics above before market execution.", "inline": False},
         ],
         "footer": {"text": f"Bade Sahab · Fib Sniper · {now_ist}"}
     }
 
     try:
         requests.post(DISCORD_WEBHOOK, json={"embeds": [embed]}, timeout=10)
-        print(f"Fib alert sent with SMC parameters: {item['name']}")
+        print(f"Fib alert sent: {item['name']} ({interval})")
     except Exception as e:
         print(f"Discord send failed: {e}")
 
 def main():
-    ist = ZoneInfo("Asia/Kolkata")
-    now_ist = datetime.now(ist)
-
-    if now_ist.weekday() >= 5:
-        print("Weekend — Fib Sniper skipped.")
-        return
-
-    market_open  = now_ist.replace(hour=9,  minute=15, second=0, microsecond=0)
-    market_close = now_ist.replace(hour=15, minute=30, second=0, microsecond=0)
-    if not (market_open <= now_ist <= market_close):
-        print(f"Outside market hours ({now_ist.strftime('%H:%M')} IST) — Fib Sniper skipped.")
-        return
+    india_open = is_india_market_hours()
 
     conn   = psycopg2.connect(DB_URL)
     cursor = conn.cursor()
 
     for item in WATCHLIST:
-        ticker = item["ticker"]
-        setup  = calculate_setup(ticker)
+        if item["market"] == "INDIA" and not india_open:
+            print(f"{item['name']}: Indian market closed — skipped.")
+            continue
 
-        if setup:
-            if was_recently_alerted(cursor, ticker, setup["direction"]):
-                print(f"{item['name']}: {setup['direction']} Golden Pocket active but cooldown in effect.")
-                continue
-            send_alert(item, setup)
-            log_alert(conn, cursor, ticker, setup["direction"])
-        else:
-            print(f"{item['name']}: No Golden Pocket setup currently.")
+        for interval in TIMEFRAMES:
+            ticker       = item["ticker"]
+            setup        = calculate_setup(ticker, interval, item["hours_per_day"])
+            cooldown_key = f"{ticker}_{interval}"
+
+            if setup:
+                if was_recently_alerted(cursor, cooldown_key, setup["direction"]):
+                    print(f"{item['name']} ({interval}): {setup['direction']} Golden Pocket active but cooldown in effect.")
+                    continue
+                send_alert(item, setup, interval)
+                log_alert(conn, cursor, cooldown_key, setup["direction"])
+            else:
+                print(f"{item['name']} ({interval}): No Golden Pocket setup currently.")
 
     cursor.close()
     conn.close()
