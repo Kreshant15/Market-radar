@@ -227,27 +227,41 @@ def send_alert(item, setup, interval):
 def main():
     india_open = is_india_market_hours()
 
-    conn   = psycopg2.connect(DB_URL)
-    cursor = conn.cursor()
-
+    # Compute every setup first — no DB connection yet. Most runs find nothing
+    # (see your own logs: mostly "No Golden Pocket setup"), so we skip touching
+    # Neon entirely on those. Connecting to Neon every 5 minutes around the
+    # clock was very likely preventing its compute from ever fully
+    # auto-suspending, which is what actually burns CU-hours — not table count.
+    hits = []
     for item in WATCHLIST:
         if item["market"] == "INDIA" and not india_open:
             print(f"{item['name']}: Indian market closed — skipped.")
             continue
 
         for interval in TIMEFRAMES:
-            ticker       = item["ticker"]
-            setup        = calculate_setup(ticker, interval, item["hours_per_day"])
-            cooldown_key = f"{ticker}_{interval}"
-
+            ticker = item["ticker"]
+            setup  = calculate_setup(ticker, interval, item["hours_per_day"])
             if setup:
-                if was_recently_alerted(cursor, cooldown_key, setup["direction"]):
-                    print(f"{item['name']} ({interval}): {setup['direction']} Golden Pocket active but cooldown in effect.")
-                    continue
-                send_alert(item, setup, interval)
-                log_alert(conn, cursor, cooldown_key, setup["direction"])
+                hits.append((item, interval, setup))
             else:
                 print(f"{item['name']} ({interval}): No Golden Pocket setup currently.")
+
+    if not hits:
+        print("No setups this run — DB connection skipped.")
+        return
+
+    conn   = psycopg2.connect(DB_URL)
+    cursor = conn.cursor()
+
+    for item, interval, setup in hits:
+        ticker       = item["ticker"]
+        cooldown_key = f"{ticker}_{interval}"
+
+        if was_recently_alerted(cursor, cooldown_key, setup["direction"]):
+            print(f"{item['name']} ({interval}): {setup['direction']} Golden Pocket active but cooldown in effect.")
+            continue
+        send_alert(item, setup, interval)
+        log_alert(conn, cursor, cooldown_key, setup["direction"])
 
     cursor.close()
     conn.close()
