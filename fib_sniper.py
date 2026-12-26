@@ -29,6 +29,14 @@ TIMEFRAMES    = ["5m", "15m"]
 EMA_PERIOD    = 200
 COOLDOWN_MINS = 60
 
+# A candle counts as "stale" when the newest CLOSED bar ended longer ago than
+# this many intervals (with a 20-minute floor so a slightly delayed Yahoo feed
+# doesn't silence real setups). This is what stops gold re-alerting all
+# weekend and Indian indices re-alerting on NSE holidays: on those days the
+# feed keeps returning Friday's / the last session's candles.
+STALE_INTERVALS     = 2
+STALE_FLOOR_MINUTES = 20
+
 def is_india_market_hours():
     ist = ZoneInfo("Asia/Kolkata")
     now = datetime.now(ist)
@@ -38,9 +46,36 @@ def is_india_market_hours():
     market_close = now.replace(hour=15, minute=30, second=0, microsecond=0)
     return market_open <= now <= market_close
 
+def interval_minutes(interval):
+    return int(interval.rstrip("m"))
+
 def get_candles_per_day(interval, hours_per_day):
-    minutes = int(interval.rstrip("m"))
+    minutes = interval_minutes(interval)
     return max(1, int((hours_per_day * 60) / minutes))
+
+def drop_forming_candle(df, interval, now_utc=None):
+    """
+    yfinance returns the CURRENT, still-forming bar as the last row. Its
+    high/low/close keep changing until the bar closes, so a setup seen on it
+    can vanish a minute later. Drop it whenever its close time is in the future.
+    """
+    if df.empty:
+        return df
+    now_utc   = now_utc or pd.Timestamp.now(tz="UTC")
+    bar_end   = df.index[-1] + pd.Timedelta(minutes=interval_minutes(interval))
+    if bar_end > now_utc:
+        return df.iloc[:-1]
+    return df
+
+def is_stale(df, interval, now_utc=None):
+    """True when the newest closed candle is too old to trade from."""
+    if df.empty:
+        return True
+    now_utc   = now_utc or pd.Timestamp.now(tz="UTC")
+    minutes   = interval_minutes(interval)
+    bar_end   = df.index[-1] + pd.Timedelta(minutes=minutes)
+    max_age   = pd.Timedelta(minutes=max(minutes * STALE_INTERVALS, STALE_FLOOR_MINUTES))
+    return (now_utc - bar_end) > max_age
 
 def was_recently_alerted(cursor, cooldown_key, direction):
     cutoff = datetime.now() - timedelta(minutes=COOLDOWN_MINS)
@@ -119,7 +154,16 @@ def detect_smc_metrics(df, direction, swing_high, swing_low):
 def calculate_setup(ticker, interval, hours_per_day):
     try:
         df = yf.Ticker(ticker).history(period="15d", interval=interval)
-        if df.empty or len(df) < EMA_PERIOD:
+        if df.empty:
+            return None
+
+        # Work on CLOSED candles only, and refuse to alert on old data.
+        df = drop_forming_candle(df, interval)
+        if is_stale(df, interval):
+            print(f"{ticker} ({interval}): latest closed candle is stale "
+                  f"({df.index[-1] if not df.empty else 'no data'}) — skipped.")
+            return None
+        if len(df) < EMA_PERIOD:
             return None
 
         df["EMA_200"] = df["Close"].ewm(span=EMA_PERIOD, adjust=False).mean()
@@ -219,10 +263,14 @@ def send_alert(item, setup, interval):
     }
 
     try:
-        requests.post(DISCORD_WEBHOOK, json={"embeds": [embed]}, timeout=10)
-        print(f"Fib alert sent: {item['name']} ({interval})")
+        r = requests.post(DISCORD_WEBHOOK, json={"embeds": [embed]}, timeout=10)
+        if r.status_code in (200, 204):
+            print(f"Fib alert sent: {item['name']} ({interval})")
+            return True
+        print(f"Discord error {r.status_code}: {r.text[:300]}")
     except Exception as e:
         print(f"Discord send failed: {e}")
+    return False
 
 def main():
     india_open = is_india_market_hours()
@@ -260,8 +308,10 @@ def main():
         if was_recently_alerted(cursor, cooldown_key, setup["direction"]):
             print(f"{item['name']} ({interval}): {setup['direction']} Golden Pocket active but cooldown in effect.")
             continue
-        send_alert(item, setup, interval)
-        log_alert(conn, cursor, cooldown_key, setup["direction"])
+        # Only start the cooldown when Discord actually accepted the alert,
+        # otherwise a failed post would silence the setup for an hour.
+        if send_alert(item, setup, interval):
+            log_alert(conn, cursor, cooldown_key, setup["direction"])
 
     cursor.close()
     conn.close()

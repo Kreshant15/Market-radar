@@ -24,7 +24,7 @@ class MacroEvent(BaseModel):
     historical_bearish: str = Field(description="% chance market reacts bearishly based on past years")
     nifty_impact:       str = Field(description="Expected Nifty 50 move in points for each scenario e.g. 'Strong print → -150 to -200 pts gap down. Weak print → +100 to +150 pts relief rally.'")
     pre_event_strategy: str = Field(description="Specific F&O strategy to consider BEFORE the event e.g. 'Buy Nifty straddle at 24000 strike, expiry this week. Avoid directional bets.'")
-    is_expiry_day:      bool = Field(description="True if this event falls on a weekly or monthly F&O expiry day")
+    is_expiry_day:      bool = Field(description="True if this event falls on an F&O expiry day: NSE expires on Tuesday, BSE/Sensex on Thursday")
     fii_dii_context:    str = Field(description="Brief note on FII/DII or global whale positioning")
     analysis:           str = Field(description="1-2 sentences on what to expect")
 
@@ -93,6 +93,16 @@ def fetch_macro_previews():
 
     return "\n".join(list(set(headlines)))
 
+# ── EXPIRY CALENDAR ───────────────────────────────────────────────────────────
+NSE_EXPIRY_WEEKDAY = 1   # Tuesday  (NSE, since 1 Sep 2025)
+BSE_EXPIRY_WEEKDAY = 3   # Thursday (BSE, since 1 Sep 2025)
+
+def next_expiry_dates(now_ist):
+    """Return (next NSE expiry date, next BSE expiry date), today included."""
+    nse_days = (NSE_EXPIRY_WEEKDAY - now_ist.weekday()) % 7
+    bse_days = (BSE_EXPIRY_WEEKDAY - now_ist.weekday()) % 7
+    return now_ist + timedelta(days=nse_days), now_ist + timedelta(days=bse_days)
+
 # ── GENERATE ──────────────────────────────────────────────────────────────────
 def generate_macro_probabilities(headlines_text):
     if not headlines_text:
@@ -101,17 +111,22 @@ def generate_macro_probabilities(headlines_text):
     client  = genai.Client()
     now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
 
-    # Figure out this week's expiry days for context
-    # NSE weekly expiry = Thursday, BSE/Sensex = Friday
-    days_until_thursday = (3 - now_ist.weekday()) % 7
-    days_until_friday   = (4 - now_ist.weekday()) % 7
-    thursday_date = (now_ist + timedelta(days=days_until_thursday)).strftime("%d %b")
-    friday_date   = (now_ist + timedelta(days=days_until_friday)).strftime("%d %b")
+    # Figure out this week's expiry days for context.
+    # Since 1 Sep 2025: NSE (Nifty weekly + all NSE monthlies) expires on
+    # TUESDAY, BSE (Sensex weekly) expires on THURSDAY. Bank Nifty has no
+    # weekly contract any more — only the monthly (last Tuesday of the month).
+    # If the expiry day is an exchange holiday, expiry moves to the previous
+    # trading day.
+    nse_expiry, bse_expiry = next_expiry_dates(now_ist)
+    nse_date = nse_expiry.strftime("%A %d %b")
+    bse_date = bse_expiry.strftime("%A %d %b")
 
     prompt = (
         f"You are an Elite Quantitative Macro Analyst for an Indian Hedge Fund.\n"
         f"Today is {now_ist.strftime('%A, %d %B %Y')}.\n"
-        f"This week's NSE expiry is Thursday {thursday_date}. BSE/Sensex expiry is Friday {friday_date}.\n\n"
+        f"Next NSE expiry (Nifty weekly) is {nse_date}. Next BSE expiry (Sensex weekly) is {bse_date}. "
+        f"Bank Nifty only has a monthly expiry (last Tuesday of the month). "
+        f"If an exchange holiday falls on an expiry day, that expiry moves to the previous trading day.\n\n"
         f"Review these headlines:\n{headlines_text}\n\n"
         "Identify MAJOR macroeconomic events in the next 1-4 days "
         "(US Fed, RBI, CPI, NFP, GDP, Crude Oil, FII data, Geopolitics, major Crypto events).\n\n"

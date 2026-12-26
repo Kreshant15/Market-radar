@@ -11,33 +11,37 @@ load_dotenv()
 DB_URL          = os.getenv("DATABASE_URL")
 WEBHOOK_PREMARKET = os.getenv("DISCORD_WEBHOOK_PREMARKET")
 
-# ── NSE SESSION (bypasses bot detection) ──────────────────────────────────────
-def get_nse_session():
-    session = requests.Session()
-    session.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                      "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-        "Accept": "*/*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Accept-Encoding": "gzip, deflate, br",
-        "Referer": "https://www.nseindia.com/",
-        "Connection": "keep-alive",
-    })
-    # Warm up the session — NSE requires cookies from the main page first
-    try:
-        session.get("https://www.nseindia.com", timeout=10)
-        time.sleep(2)
-        session.get("https://www.nseindia.com/market-data/equity-derivatives-watch", timeout=10)
-        time.sleep(1)
-    except Exception as e:
-        print(f"NSE session warmup warning: {e}")
-    return session
-
 from jugaad_data.nse import NSELive
 
-def fetch_option_chain(session, symbol="NIFTY"):
+# Strikes either side of ATM whose premiums are saved for the F&O engine.
+PREMIUM_STRIKES_EACH_SIDE = 12
+EXPIRY_FORMATS = ("%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d")
+
+def parse_expiry(value):
+    """Turn any expiry string NSE/jugaad uses into a date, or None."""
+    if not value or not isinstance(value, str):
+        return None
+    for fmt in EXPIRY_FORMATS:
+        try:
+            return datetime.strptime(value.strip(), fmt).date()
+        except ValueError:
+            continue
+    return None
+
+def row_expiry(row):
+    """Expiry of one option-chain row, read from the row or its CE/PE legs."""
+    for value in (row.get("expiryDate"), row.get("expiryDates")):
+        d = parse_expiry(value)
+        if d:
+            return d
+    for side in ("CE", "PE"):
+        d = parse_expiry((row.get(side) or {}).get("expiryDate"))
+        if d:
+            return d
+    return None
+
+def fetch_option_chain(symbol="NIFTY"):
     try:
-        from jugaad_data.nse import NSELive
         n = NSELive()
         if symbol == "NIFTY":
             return n.equities_option_chain("NIFTY")
@@ -74,46 +78,28 @@ def parse_option_chain(data, symbol="NIFTY"):
             if spot > 0:
                 break
 
-        # ── Nearest expiry — from first row's expiryDates field ───────────────
-        nearest_expiry = None
-        for row in rows:
-            if row.get("expiryDates"):
-                nearest_expiry = row["expiryDates"]  # e.g. "07-Jul-2026"
-                break
-            # fallback: get from CE or PE expiryDate
-            for side in ("CE", "PE"):
-                ed = row.get(side, {}).get("expiryDate")
-                if ed:
-                    nearest_expiry = ed  # e.g. "07-07-2026"
-                    break
-            if nearest_expiry:
-                break
+        # ── Nearest expiry — parse every expiry we can see, pick the earliest ─
+        # that hasn't passed yet. The old code took the FIRST row's expiry
+        # (which isn't guaranteed to be the nearest) and, if string formats
+        # didn't match, silently used ALL expiries mixed together — which
+        # inflates OI and corrupts PCR / max pain.
+        today_ist = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        candidates = {parse_expiry(e) for e in records.get("expiryDates", []) or []}
+        candidates |= {row_expiry(r) for r in rows}
+        candidates = sorted(d for d in candidates if d and d >= today_ist)
 
-        if not nearest_expiry:
+        if not candidates:
             print(f"{symbol}: Could not determine expiry.")
             return None
 
+        nearest = candidates[0]
+        nearest_expiry = nearest.strftime("%d-%b-%Y")
         print(f"{symbol}: Spot={spot} | Nearest expiry={nearest_expiry}")
 
-        # ── Filter to nearest expiry only ─────────────────────────────────────
-        # jugaad uses expiryDates at row level AND expiryDate inside CE/PE
-        # We match on both formats
-        def is_nearest(row):
-            if row.get("expiryDates") == nearest_expiry:
-                return True
-            for side in ("CE", "PE"):
-                if row.get(side, {}).get("expiryDate") == nearest_expiry:
-                    return True
-            # Also try matching DD-MM-YYYY vs DD-Jul-YYYY loosely by day+year
-            return False
-
-        chain = [row for row in rows if is_nearest(row)]
-
-        # Fallback — if filter returns nothing, use ALL rows
-        # (happens when expiry format mismatch)
+        chain = [row for row in rows if row_expiry(row) == nearest]
         if not chain:
-            print(f"{symbol}: Expiry filter returned 0 rows, using all rows as fallback.")
-            chain = rows
+            print(f"{symbol}: No strikes found for nearest expiry {nearest_expiry} — skipping.")
+            return None
 
         print(f"{symbol}: {len(chain)} strikes in chain.")
 
@@ -123,6 +109,8 @@ def parse_option_chain(data, symbol="NIFTY"):
         pe_oi_map  = {}
         ce_buildup = {}
         pe_buildup = {}
+        ce_ltp_map = {}
+        pe_ltp_map = {}
 
         for row in chain:
             strike = row.get("strikePrice", 0)
@@ -143,6 +131,8 @@ def parse_option_chain(data, symbol="NIFTY"):
             pe_oi_map[strike]  = pe_oi
             ce_buildup[strike] = ce_chg
             pe_buildup[strike] = pe_chg
+            ce_ltp_map[strike] = float(ce.get("lastPrice", 0) or 0)
+            pe_ltp_map[strike] = float(pe.get("lastPrice", 0) or 0)
 
         print(f"{symbol}: Total CE OI={total_ce_oi} | Total PE OI={total_pe_oi}")
 
@@ -175,6 +165,16 @@ def parse_option_chain(data, symbol="NIFTY"):
             key=lambda x: x[1], reverse=True
         )[:2]
 
+        # ── Real premiums near ATM (used by the F&O engine) ───────────────────
+        atm = min(strikes, key=lambda k: abs(k - spot)) if spot > 0 else strikes[len(strikes) // 2]
+        atm_idx = strikes.index(atm)
+        lo = max(0, atm_idx - PREMIUM_STRIKES_EACH_SIDE)
+        hi = atm_idx + PREMIUM_STRIKES_EACH_SIDE + 1
+        strike_premiums = [
+            {"strike": k, "ce_ltp": ce_ltp_map.get(k, 0.0), "pe_ltp": pe_ltp_map.get(k, 0.0)}
+            for k in strikes[lo:hi]
+        ]
+
         # ── OI bias ───────────────────────────────────────────────────────────
         if pcr > 1.3:
             oi_bias = "BULLISH"
@@ -200,6 +200,7 @@ def parse_option_chain(data, symbol="NIFTY"):
             "pe_buildup":   top_pe_build,
             "oi_bias":      oi_bias,
             "oi_read":      oi_read,
+            "strike_premiums": strike_premiums,
         }
 
     except Exception as e:
@@ -234,11 +235,13 @@ def save_oi_snapshot(parsed):
                 timestamp TIMESTAMP DEFAULT NOW()
             )
         """)
+        cursor.execute("ALTER TABLE oi_snapshots ADD COLUMN IF NOT EXISTS strike_premiums JSONB")
         cursor.execute("""
             INSERT INTO oi_snapshots
             (symbol, spot, expiry, pcr, max_pain, total_ce_oi, total_pe_oi,
-             top_ce_walls, top_pe_walls, ce_buildup, pe_buildup, oi_bias, oi_read)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+             top_ce_walls, top_pe_walls, ce_buildup, pe_buildup, oi_bias, oi_read,
+             strike_premiums)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
         """, (
             parsed["symbol"], parsed["spot"], parsed["expiry"],
             parsed["pcr"], parsed["max_pain"],
@@ -247,7 +250,8 @@ def save_oi_snapshot(parsed):
             json.dumps(parsed["top_pe_walls"]),
             json.dumps(parsed["ce_buildup"]),
             json.dumps(parsed["pe_buildup"]),
-            parsed["oi_bias"], parsed["oi_read"]
+            parsed["oi_bias"], parsed["oi_read"],
+            json.dumps(parsed.get("strike_premiums", []))
         ))
         # Keep only last 20 snapshots per symbol
         cursor.execute("""
@@ -354,7 +358,7 @@ def main():
 
     for symbol in symbols:
         print(f"Fetching {symbol} options chain...")
-        raw    = fetch_option_chain(None, symbol)  # session=None, jugaad handles it
+        raw    = fetch_option_chain(symbol)
         parsed = parse_option_chain(raw, symbol)
         if parsed:
             save_oi_snapshot(parsed)

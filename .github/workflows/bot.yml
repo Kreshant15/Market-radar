@@ -3,29 +3,30 @@ name: Market Radar Bot
 on:
   workflow_dispatch:
 
+# Only one run of this workflow at a time. If cron-job.org fires again while a
+# run is still going, the new run waits instead of posting a duplicate alert.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-        
+
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: '3.10'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
 
-      - name: Cache pip packages
-        uses: actions/cache@v3
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
-          
       - name: Install dependencies
         run: pip install -r requirements.txt
-        
+
       - name: Run Market Bot
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

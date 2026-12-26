@@ -3,7 +3,7 @@ import json
 import time
 import psycopg2
 import requests
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 from google import genai
@@ -15,51 +15,93 @@ DB_URL            = os.getenv("DATABASE_URL")
 WEBHOOK_PREMARKET = os.getenv("DISCORD_WEBHOOK_PREMARKET")
 GEMINI_API_KEY    = os.getenv("GEMINI_API_KEY")
 
+# Indices this engine can trade. SENSEX is left out on purpose: the OI engine
+# can't fetch a SENSEX option chain (jugaad only covers NSE), so any SENSEX
+# trade would have been built on strikes and premiums Gemini made up.
+SUPPORTED_INDICES = ["NIFTY", "BANKNIFTY"]
+
+# Exchange lot sizes. NSE revises these every few months, so they can be
+# overridden from the environment (e.g. LOT_SIZE_NIFTY=65) without a code change.
+# Defaults are NSE's revision effective 30 Dec 2025.
+LOT_SIZES = {
+    "NIFTY":     int(os.getenv("LOT_SIZE_NIFTY", "65")),
+    "BANKNIFTY": int(os.getenv("LOT_SIZE_BANKNIFTY", "30")),
+}
+
+# Ignore OI snapshots older than this. Without it, a failed OI run meant this
+# engine quietly recommended trades off yesterday's (or Friday's) chain.
+MAX_OI_AGE_HOURS = float(os.getenv("FO_MAX_OI_AGE_HOURS", "12"))
+
 # ── STRUCTURED OUTPUT SCHEMA ──────────────────────────────────────────────────
+# Gemini now only PICKS the trade (direction, strikes, legs). Every premium,
+# net debit/credit and max profit/loss is filled in by code from the real
+# option chain, so none of those numbers is an AI estimate any more.
+class OptionLeg(BaseModel):
+    action:      str = Field(description="BUY or SELL")
+    strike:      int = Field(description="Strike price — MUST be one of the strikes in the premium table")
+    option_type: str = Field(description="CE or PE")
+
 class FORecommendation(BaseModel):
-    index:           str = Field(description="NIFTY, BANKNIFTY, or SENSEX")
-    bias:            str = Field(description="BULLISH, BEARISH, or NEUTRAL")
-    strategy:        str = Field(description="Specific options strategy name e.g. Bear Put Spread")
-    leg_1:           str = Field(description="First leg — e.g. 'Buy 24000 PE @ ₹120'")
-    leg_2:           str = Field(description="Second leg — e.g. 'Sell 23800 PE @ ₹60'. 'NONE' if single leg.")
-    expiry:          str = Field(description="Expiry date of the recommended trade")
-    target_pts:      str = Field(description="Target in index points — e.g. '+120 pts'")
-    stop_loss_pts:   str = Field(description="Stop loss in index points — e.g. '-60 pts'")
-    max_profit:      str = Field(description="Estimated max profit in INR for 1 lot")
-    max_loss:        str = Field(description="Estimated max loss in INR for 1 lot")
-    confidence:      int = Field(description="AI confidence in this trade 0-100")
-    reasoning:       str = Field(description="2-3 sentences — why this trade, what OI/global data supports it")
-    key_risk:        str = Field(description="One sentence — what would invalidate this trade")
+    index:         str = Field(description="NIFTY or BANKNIFTY")
+    bias:          str = Field(description="BULLISH, BEARISH, or NEUTRAL")
+    strategy:      str = Field(description="Specific options strategy name e.g. Bear Put Spread, Iron Condor")
+    legs:          list[OptionLeg] = Field(description="1 to 4 legs, every strike taken from the premium table")
+    target_pts:    str = Field(description="Target in index points — e.g. '+120 pts'")
+    stop_loss_pts: str = Field(description="Stop loss in index points — e.g. '-60 pts'")
+    confidence:    int = Field(description="AI confidence in this trade 0-100")
+    reasoning:     str = Field(description="2-3 sentences — why this trade, what OI/global data supports it")
+    key_risk:      str = Field(description="One sentence — what would invalidate this trade")
 
 class FOReport(BaseModel):
     recommendations: list[FORecommendation]
 
+# ── DATA ──────────────────────────────────────────────────────────────────────
 def fetch_latest_oi(cursor, symbol):
-    """Pull most recent OI snapshot for a symbol."""
+    """Pull the most recent OI snapshot for a symbol, if it's fresh enough."""
     cursor.execute("""
         SELECT spot, expiry, pcr, max_pain, total_ce_oi, total_pe_oi,
-               top_ce_walls, top_pe_walls, ce_buildup, pe_buildup, oi_bias, oi_read
+               top_ce_walls, top_pe_walls, ce_buildup, pe_buildup, oi_bias, oi_read,
+               strike_premiums, timestamp
         FROM oi_snapshots
         WHERE symbol = %s
         ORDER BY timestamp DESC LIMIT 1
     """, (symbol,))
     row = cursor.fetchone()
     if not row:
+        print(f"{symbol}: no OI snapshot in DB.")
         return None
+
+    snap_time = row[13]
+    # oi_snapshots.timestamp is a naive TIMESTAMP filled by NOW() on Neon (UTC).
+    if snap_time.tzinfo is None:
+        snap_time = snap_time.replace(tzinfo=timezone.utc)
+    age = datetime.now(timezone.utc) - snap_time
+    if age > timedelta(hours=MAX_OI_AGE_HOURS):
+        print(f"{symbol}: latest OI snapshot is {age.total_seconds() / 3600:.1f}h old "
+              f"(limit {MAX_OI_AGE_HOURS}h) — skipped.")
+        return None
+
+    premiums = row[12] or []
+    if not premiums:
+        print(f"{symbol}: snapshot has no premium data (needs the updated oi_engine.py) — skipped.")
+        return None
+
     return {
-        "symbol":       symbol,
-        "spot":         float(row[0]),
-        "expiry":       row[1],
-        "pcr":          float(row[2]),
-        "max_pain":     float(row[3]),
-        "total_ce_oi":  row[4],
-        "total_pe_oi":  row[5],
-        "top_ce_walls": row[6],
-        "top_pe_walls": row[7],
-        "ce_buildup":   row[8],
-        "pe_buildup":   row[9],
-        "oi_bias":      row[10],
-        "oi_read":      row[11],
+        "symbol":          symbol,
+        "spot":            float(row[0]),
+        "expiry":          row[1],
+        "pcr":             float(row[2]),
+        "max_pain":        float(row[3]),
+        "total_ce_oi":     row[4],
+        "total_pe_oi":     row[5],
+        "top_ce_walls":    row[6],
+        "top_pe_walls":    row[7],
+        "ce_buildup":      row[8],
+        "pe_buildup":      row[9],
+        "oi_bias":         row[10],
+        "oi_read":         row[11],
+        "strike_premiums": premiums,
+        "snapshot_time":   snap_time,
     }
 
 def fetch_overnight_events(cursor):
@@ -74,27 +116,30 @@ def fetch_overnight_events(cursor):
     """)
     return cursor.fetchall()
 
+# ── PROMPT ────────────────────────────────────────────────────────────────────
 def build_prompt(oi_data_list, events):
-    """Constructs the Gemini prompt from OI + overnight events."""
+    """Constructs the Gemini prompt from OI + real premiums + overnight events."""
     today = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%A, %d %B %Y")
 
-    # OI context block
     oi_block = ""
     for d in oi_data_list:
-        if not d:
-            continue
         ce_walls = ", ".join([f"{int(s):,} ({int(o):,} OI)" for s, o in d["top_ce_walls"]])
         pe_walls = ", ".join([f"{int(s):,} ({int(o):,} OI)" for s, o in d["top_pe_walls"]])
+        premium_rows = "\n".join(
+            f"    {int(p['strike'])}: CE {float(p['ce_ltp']):.2f} | PE {float(p['pe_ltp']):.2f}"
+            for p in d["strike_premiums"]
+        )
         oi_block += f"""
-{d['symbol']}:
+{d['symbol']} (lot size {LOT_SIZES[d['symbol']]}):
   Spot: {d['spot']:,.2f} | Expiry: {d['expiry']} | PCR: {d['pcr']}
   Max Pain: {int(d['max_pain']):,} | OI Bias: {d['oi_bias']}
   CE Walls (Resistance): {ce_walls}
   PE Walls (Support): {pe_walls}
   OI Read: {d['oi_read']}
+  Premium table (strike: CE last price | PE last price):
+{premium_rows}
 """
 
-    # Overnight events block
     events_block = ""
     if events:
         for ev in events:
@@ -102,29 +147,32 @@ def build_prompt(oi_data_list, events):
     else:
         events_block = "No major overnight events.\n"
 
+    index_list = ", ".join(d["symbol"] for d in oi_data_list)
+
     return f"""You are an Elite F&O Options Strategist for an Indian trading desk.
 Today is {today}.
 
-LIVE OI DATA (just fetched from NSE/BSE):
+LIVE OI DATA (from the NSE option chain):
 {oi_block}
 
 OVERNIGHT MACRO EVENTS (last 24h, sorted by impact):
 {events_block}
 
-Based on the OI structure and overnight events, generate ONE specific F&O trade recommendation 
-for EACH of the following: NIFTY, BANKNIFTY, SENSEX.
+Based on the OI structure and overnight events, generate ONE specific F&O trade recommendation
+for EACH of the following and nothing else: {index_list}.
 
 Rules:
-- Use NEAREST expiry only
+- Use the expiry shown for that index only
+- Every leg's strike MUST be a strike listed in that index's premium table. Never invent strikes.
+- Do NOT state premiums, debits, credits, max profit or max loss — those are calculated separately.
 - Recommend spread strategies (Bull Call Spread, Bear Put Spread, Iron Condor) over naked options
 - Strike selection must be near the CE/PE walls from OI data — not random
 - If PCR > 1.3 → lean BULLISH. If PCR < 0.7 → lean BEARISH. Between → NEUTRAL/Iron Condor
 - Max pain acts as a magnet — price tends to drift toward it by expiry
-- Be specific: exact strikes, exact expiry, estimated premium
 - Keep reasoning tight — 2-3 sentences max
 - key_risk must be ONE specific price level that invalidates the trade
-- NEVER recommend naked short strangles or short straddles — unlimited loss risk for retail traders
-- Prefer defined-risk spreads: Iron Condor over Short Strangle, Bull/Bear spreads over naked options
+- NEVER recommend naked short options, short strangles or short straddles — unlimited loss risk for retail traders
+- Every SELL leg must be covered by a BUY leg of the same option type (defined risk only)
 """
 
 def generate_fo_recommendations(oi_data_list, events):
@@ -151,9 +199,85 @@ def generate_fo_recommendations(oi_data_list, events):
             print(f"Retrying in {delay}s... ({e})")
             time.sleep(delay)
 
-def build_fo_embed(rec):
+# ── PRICING (every number comes from the real chain) ──────────────────────────
+def price_trade(rec, oi):
+    """
+    Look every leg up in the snapshot's premium table and work out the net
+    premium and the max profit / max loss at expiry for one lot.
+    Returns None (with a printed reason) if the trade can't be priced honestly.
+    """
+    legs = rec.get("legs") or []
+    if not 1 <= len(legs) <= 4:
+        print(f"{oi['symbol']}: {len(legs)} legs — rejected.")
+        return None
+
+    table  = {int(p["strike"]): p for p in oi["strike_premiums"]}
+    lot    = LOT_SIZES[oi["symbol"]]
+    priced = []
+    net    = 0.0   # positive = net credit received, negative = net debit paid
+
+    for leg in legs:
+        try:
+            strike = int(leg.get("strike", 0))
+        except (TypeError, ValueError):
+            strike = 0
+        otype  = str(leg.get("option_type", "")).upper().strip()
+        action = str(leg.get("action", "")).upper().strip()
+        row    = table.get(strike)
+        if row is None or otype not in ("CE", "PE") or action not in ("BUY", "SELL"):
+            print(f"{oi['symbol']}: leg {action} {strike} {otype} not in the live chain — trade rejected.")
+            return None
+        premium = float(row["ce_ltp"] if otype == "CE" else row["pe_ltp"])
+        if premium <= 0:
+            print(f"{oi['symbol']}: {strike} {otype} has no traded price — trade rejected.")
+            return None
+        net += premium if action == "SELL" else -premium
+        priced.append({"action": action, "strike": strike, "type": otype, "premium": premium})
+
+    # Defined risk only: every sold option must be covered by a bought one of the same type.
+    for otype in ("CE", "PE"):
+        sold   = sum(1 for p in priced if p["type"] == otype and p["action"] == "SELL")
+        bought = sum(1 for p in priced if p["type"] == otype and p["action"] == "BUY")
+        if sold > bought:
+            print(f"{oi['symbol']}: uncovered short {otype} — trade rejected.")
+            return None
+
+    def payoff(price):
+        total = net
+        for p in priced:
+            intrinsic = max(0.0, price - p["strike"]) if p["type"] == "CE" else max(0.0, p["strike"] - price)
+            total += intrinsic if p["action"] == "BUY" else -intrinsic
+        return total * lot
+
+    # Payoff at expiry is piecewise-linear with kinks only at the leg strikes,
+    # so its max and min sit on a leg strike or at the ends (0 and far above).
+    leg_strikes = sorted({p["strike"] for p in priced})
+    grid        = [0.0] + leg_strikes + [leg_strikes[-1] * 3]
+    values      = [payoff(x) for x in grid]
+
+    # More long calls than short calls means profit keeps growing with price.
+    long_ce  = sum(1 for p in priced if p["type"] == "CE" and p["action"] == "BUY")
+    short_ce = sum(1 for p in priced if p["type"] == "CE" and p["action"] == "SELL")
+    unlimited_upside = long_ce > short_ce
+
+    return {
+        "legs":       priced,
+        "net":        net,
+        "lot":        lot,
+        "max_profit": None if unlimited_upside else max(values),
+        "max_loss":   min(values),
+    }
+
+def fmt_inr(value):
+    if value is None:
+        return "Unlimited"
+    sign = "-" if value < 0 else ""
+    return f"{sign}₹{abs(value):,.0f}"
+
+# ── DISCORD ───────────────────────────────────────────────────────────────────
+def build_fo_embed(rec, oi, pricing):
     """Builds a single Discord embed for one F&O recommendation."""
-    bias  = rec.get("bias", "NEUTRAL").upper()
+    bias  = str(rec.get("bias", "NEUTRAL")).upper()
     icon  = "🟢" if bias == "BULLISH" else "🔴" if bias == "BEARISH" else "⚪"
     color = 5763719 if bias == "BULLISH" else 15548997 if bias == "BEARISH" else 8421504
 
@@ -165,29 +289,35 @@ def build_fo_embed(rec):
     else:
         conf_badge = f"🌫️ {conf}% confidence"
 
-    leg_2_val = rec.get("leg_2", "NONE")
+    legs_str = "\n".join(
+        f"`{p['action'].title()} {p['strike']} {p['type']} @ ₹{p['premium']:,.2f}`"
+        for p in pricing["legs"]
+    )
+    net     = pricing["net"] * pricing["lot"]
+    net_str = f"Credit {fmt_inr(net)}" if net >= 0 else f"Debit {fmt_inr(-net)}"
+
+    snap_ist = oi["snapshot_time"].astimezone(ZoneInfo("Asia/Kolkata")).strftime("%I:%M %p IST, %d %b")
 
     fields = [
-        {"name": "📌 Leg 1", "value": f"`{rec.get('leg_1', 'N/A')}`", "inline": True},
+        {"name": "📌 Legs",        "value": legs_str,                                 "inline": False},
+        {"name": "💵 Net (1 lot)", "value": f"{net_str} · lot {pricing['lot']}",     "inline": True},
+        {"name": "💰 Max Profit",  "value": fmt_inr(pricing["max_profit"]),           "inline": True},
+        {"name": "💸 Max Loss",    "value": fmt_inr(pricing["max_loss"]),             "inline": True},
+        {"name": "🎯 Target",      "value": rec.get("target_pts") or "N/A",           "inline": True},
+        {"name": "🛑 Stop Loss",   "value": rec.get("stop_loss_pts") or "N/A",        "inline": True},
+        {"name": "🧠 Reasoning",   "value": (rec.get("reasoning") or "N/A")[:1000],   "inline": False},
+        {"name": "⚠️ Key Risk",    "value": (rec.get("key_risk") or "N/A")[:1000],    "inline": False},
     ]
-    if leg_2_val and leg_2_val != "NONE":
-        fields.append({"name": "📌 Leg 2", "value": f"`{leg_2_val}`", "inline": True})
-
-    fields.extend([
-        {"name": "📅 Expiry",     "value": rec.get("expiry", "N/A"),      "inline": True},
-        {"name": "🎯 Target",     "value": rec.get("target_pts", "N/A"),   "inline": True},
-        {"name": "🛑 Stop Loss",  "value": rec.get("stop_loss_pts", "N/A"),"inline": True},
-        {"name": "💰 Max Profit", "value": rec.get("max_profit", "N/A"),   "inline": True},
-        {"name": "💸 Max Loss",   "value": rec.get("max_loss", "N/A"),     "inline": True},
-        {"name": "🧠 Reasoning",  "value": rec.get("reasoning", "N/A"),   "inline": False},
-        {"name": "⚠️ Key Risk",   "value": rec.get("key_risk", "N/A"),    "inline": False},
-    ])
 
     now_ist = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")
 
     return {
-        "title": f"{icon} {rec.get('index')} F&O Play · {rec.get('strategy')}",
-        "description": f"{bias} · {conf_badge}\nExpiry: **{rec.get('expiry', 'N/A')}**",
+        "title": f"{icon} {oi['symbol']} F&O Play · {rec.get('strategy')}"[:256],
+        "description": (
+            f"{bias} · {conf_badge}\n"
+            f"Expiry: **{oi['expiry']}** · Spot ₹{oi['spot']:,.2f}\n"
+            f"*Premiums are last traded prices from the option chain at {snap_ist}.*"
+        ),
         "color": color,
         "fields": fields,
         "footer": {"text": f"Bade Sahab · F&O Desk · {now_ist}"}
@@ -197,7 +327,6 @@ def send_fo_report(embeds):
     if not embeds:
         print("No F&O recommendations to send.")
         return
-    # Send header message first
     now_ist = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y")
     try:
         requests.post(
@@ -238,6 +367,7 @@ def ensure_tables(cursor, conn):
             timestamp TIMESTAMP DEFAULT NOW()
         )
     """)
+    cursor.execute("ALTER TABLE oi_snapshots ADD COLUMN IF NOT EXISTS strike_premiums JSONB")
     conn.commit()
 
 def main():
@@ -252,17 +382,11 @@ def main():
     conn   = psycopg2.connect(DB_URL)
     cursor = conn.cursor()
 
-    ensure_tables(cursor, conn)  # ← The function is called here!
+    ensure_tables(cursor, conn)
 
-    oi_data_list = [
-        fetch_latest_oi(cursor, "NIFTY"),
-        fetch_latest_oi(cursor, "BANKNIFTY"),
-        fetch_latest_oi(cursor, "SENSEX"),
-    ]
-
-    available = [d for d in oi_data_list if d is not None]
+    available = [d for d in (fetch_latest_oi(cursor, s) for s in SUPPORTED_INDICES) if d]
     if not available:
-        print("No OI data in DB — run oi_engine.py first.")
+        print("No fresh OI data with premiums in DB — run oi_engine.py first.")
         cursor.close()
         conn.close()
         return
@@ -274,14 +398,23 @@ def main():
     print(f"OI data loaded for: {[d['symbol'] for d in available]}")
     print(f"Overnight events: {len(events)}")
 
-    report = generate_fo_recommendations(oi_data_list, events)
+    report = generate_fo_recommendations(available, events)
     if not report:
         print("Gemini returned no recommendations.")
         return
 
+    by_symbol = {d["symbol"]: d for d in available}
     embeds = []
     for rec in report.get("recommendations", []):
-        embeds.append(build_fo_embed(rec))
+        symbol = str(rec.get("index", "")).upper().replace(" ", "")
+        oi = by_symbol.get(symbol)
+        if not oi:
+            print(f"Skipping recommendation for {symbol}: no fresh OI data for it.")
+            continue
+        pricing = price_trade(rec, oi)
+        if not pricing:
+            continue
+        embeds.append(build_fo_embed(rec, oi, pricing))
 
     send_fo_report(embeds)
     print("F&O Engine complete.")
