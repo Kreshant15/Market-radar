@@ -14,6 +14,8 @@ jobs:
   run-scorecard:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      PYTHONUNBUFFERED: "1"   # print lines as they happen, so a stuck run shows where it stopped
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

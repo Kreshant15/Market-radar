@@ -176,10 +176,11 @@ Rules:
 """
 
 def generate_fo_recommendations(oi_data_list, events):
-    client = genai.Client()
+    # Cap each try so a hung call can't run past the 10-minute job limit.
+    client = genai.Client(http_options=types.HttpOptions(timeout=100_000))
     prompt = build_prompt(oi_data_list, events)
 
-    delays = [2, 4, 8, 16, 32]
+    delays = [5, 10, 0]   # 3 tries, about 5 minutes at most
     for attempt, delay in enumerate(delays):
         try:
             response = client.models.generate_content(

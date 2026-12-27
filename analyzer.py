@@ -1,5 +1,6 @@
 import os
 import json
+import time
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -32,12 +33,17 @@ class MarketAnalysis(BaseModel):
 class BatchMarketAnalysis(BaseModel):
     analyses: list[MarketAnalysis]
 
+# The news bot runs every 10 minutes, so a Gemini call must never hang the
+# run. Each try is capped; two tries in all.
+GEMINI_TIMEOUT_MS      = 90_000
+GEMINI_RETRY_WAIT_SECS = [5]
+
 def analyze_headlines_batch(headlines: list[str]) -> str:
     """Uses Gemini to analyze a BATCH of news headlines in a single API call to save tokens."""
     if not headlines:
         return '{"analyses": []}'
 
-    client = genai.Client()
+    client = genai.Client(http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS))
     
     # Format the list of headlines into a numbered text block for the AI
     headlines_text = "\n".join([f"{i+1}. {hl}" for i, hl in enumerate(headlines)])
@@ -66,17 +72,21 @@ def analyze_headlines_batch(headlines: list[str]) -> str:
         f"- If Bullish + VIX Crush/Stable: Bull Put Spread (Credit).\n"
     )
     
-    try:
-        response = client.models.generate_content(
-            model="gemini-3.1-flash-lite",
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=BatchMarketAnalysis,
-                temperature=0.1, 
-            ),
-        )
-        return response.text
-    except Exception as e:
-        print(f"Batch Analysis API Error: {e}")
-        return '{"analyses": []}'
+    for attempt, wait in enumerate(GEMINI_RETRY_WAIT_SECS + [None]):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.1-flash-lite",
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=BatchMarketAnalysis,
+                    temperature=0.1,
+                ),
+            )
+            return response.text
+        except Exception as e:
+            if wait is None:
+                print(f"Batch Analysis API Error: {e}")
+                return '{"analyses": []}'
+            print(f"Gemini try {attempt + 1} failed ({e}), retrying in {wait}s...")
+            time.sleep(wait)

@@ -13,6 +13,8 @@ jobs:
   run-oi:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      PYTHONUNBUFFERED: "1"   # print lines as they happen, so a stuck run shows where it stopped
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

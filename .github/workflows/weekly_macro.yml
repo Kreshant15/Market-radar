@@ -14,6 +14,8 @@ jobs:
   run-calendar:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      PYTHONUNBUFFERED: "1"   # print lines as they happen, so a stuck run shows where it stopped
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4

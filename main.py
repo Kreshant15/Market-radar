@@ -352,6 +352,22 @@ def send_discord_alert(headline, data, nifty_spot, banknifty_spot, vix_level, ta
     return False
 
 
+def ensure_connection(conn, cursor):
+    """Return a working (conn, cursor), reconnecting if Neon dropped it."""
+    try:
+        cursor.execute("SELECT 1")
+        cursor.fetchone()
+        return conn, cursor
+    except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
+        print(f"Database connection lost ({e}), reconnecting...")
+        for thing in (cursor, conn):
+            try:
+                thing.close()
+            except Exception:
+                pass
+        conn = init_database()
+        return conn, conn.cursor()
+
 def main():
     conn   = init_database()
     cursor = conn.cursor()
@@ -384,6 +400,11 @@ def main():
             except Exception as e:
                 print(f"Gemini batch call failed: {e}")
                 parsed_batch = []
+
+            # The connection sat idle while Gemini answered; Neon closes idle
+            # connections, so check it and reconnect before using it again.
+            if parsed_batch:
+                conn, cursor = ensure_connection(conn, cursor)
 
             for item in parsed_batch:
                 headline = item.get("headline_analyzed")

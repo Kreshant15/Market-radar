@@ -12,6 +12,7 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 import alert_store
+from news_fetcher import fetch_feed
 
 load_dotenv()
 DISCORD_WEBHOOK_MACRO = os.getenv("DISCORD_WEBHOOK_MACRO")
@@ -131,13 +132,13 @@ def fetch_macro_previews():
     for query, region in queries:
         try:
             url  = f"https://news.google.com/rss/search?q={query.replace(' ', '+')}&hl={region}"
-            feed = feedparser.parse(url)
+            feed = fetch_feed(url)
             headlines.extend([e.title for e in feed.entries[:6]])
         except Exception as e:
             print(f"Feed error: {e}")
 
     try:
-        coindesk = feedparser.parse("https://www.coindesk.com/arc/outboundfeeds/rss/")
+        coindesk = fetch_feed("https://www.coindesk.com/arc/outboundfeeds/rss/")
         headlines.extend([e.title for e in coindesk.entries[:4]])
     except Exception:
         pass

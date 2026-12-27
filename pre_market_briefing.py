@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 
 load_dotenv()
 DB_URL = os.getenv("DATABASE_URL")
@@ -110,7 +111,8 @@ def extract_bias_from_briefing(briefing_text):
         return "SIDEWAYS", 16744192
 
 def generate_briefing(events, cues):
-    client = genai.Client()
+    # Cap each try so a hung call can't run past the 10-minute job limit.
+    client = genai.Client(http_options=types.HttpOptions(timeout=100_000))
 
     cues_text = "\n".join([
         f"- {k}: {d['value']} ({d['change']})" for k, d in cues.items()
@@ -151,7 +153,7 @@ contradict yourself across sections.
 
 Keep total response under 300 words. Be direct. No fluff."""
 
-    delays = [2, 4, 8, 16, 32]
+    delays = [5, 10, 0]   # 3 tries, about 5 minutes at most
     for attempt, delay in enumerate(delays):
         try:
             response = client.models.generate_content(
