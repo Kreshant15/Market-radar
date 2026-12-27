@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
+import alert_store
 
 load_dotenv()
 DISCORD_WEBHOOK_MACRO = os.getenv("DISCORD_WEBHOOK_MACRO")
@@ -46,13 +47,19 @@ def get_db():
     conn.commit()
     return conn, cursor
 
+# The radar looks 1–4 days ahead, so the same event shows up on several
+# daily runs, and Gemini names it a little differently each time
+# ("US CPI Data (Nov)" / "US CPI Inflation Release"). Remember each event for
+# 4 days and match names loosely, so it's announced once, not every day.
+MACRO_MEMORY_HOURS = 96
+
 def was_recently_alerted(cursor, event_name):
-    cutoff = datetime.now() - timedelta(hours=20)
+    cutoff = datetime.now() - timedelta(hours=MACRO_MEMORY_HOURS)
     cursor.execute(
-        "SELECT 1 FROM macro_alerts WHERE event_name = %s AND timestamp > %s",
-        (event_name, cutoff)
+        "SELECT event_name FROM macro_alerts WHERE timestamp > %s",
+        (cutoff,)
     )
-    return cursor.fetchone() is not None
+    return any(alert_store.names_match(event_name, old) for (old,) in cursor.fetchall())
 
 def log_macro_alert(conn, cursor, event_name):
     cursor.execute(
@@ -226,10 +233,11 @@ def send_macro_alert(event):
         )
         if r.status_code in (200, 204):
             print(f"Macro alert sent: {safe('event_name')}")
-        else:
-            print(f"Discord error {r.status_code}: {r.text}")
+            return True
+        print(f"Discord error {r.status_code}: {r.text}")
     except Exception as e:
         print(f"Discord send failed: {e}")
+    return False
 
 # ── MAIN ──────────────────────────────────────────────────────────────────────
 def main():
@@ -260,11 +268,13 @@ def main():
     for event in events:
         name = event.get("event_name", "Unknown")
         if was_recently_alerted(cursor, name):
-            print(f"Skipped (already alerted today): {name}")
+            print(f"Skipped (already announced in the last {MACRO_MEMORY_HOURS}h): {name}")
             continue
-        send_macro_alert(event)
-        log_macro_alert(conn, cursor, name)
-        fired += 1
+        # Only remember it when Discord accepted it, so a failed post retries
+        # on the next run instead of being silenced for days.
+        if send_macro_alert(event):
+            log_macro_alert(conn, cursor, name)
+            fired += 1
 
     print(f"Sent {fired} new macro warnings.")
     cursor.close()

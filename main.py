@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 import news_fetcher
 import analyzer
+import alert_store
 
 load_dotenv()
 DB_URL = os.getenv("DATABASE_URL")
@@ -41,7 +42,10 @@ def init_database(retries=3, delay=5):
                 "affected_sector": "TEXT", "affected_stock": "TEXT", "target_ticker": "TEXT",
                 "micro_strategy": "TEXT", "target_spot": "NUMERIC", "trap_checked": "BOOLEAN DEFAULT FALSE",
                 "direction_probability": "TEXT", "event_region": "TEXT", "nifty_direction": "TEXT",
-                "macro_actual_data": "TEXT", "macro_forecast_data": "TEXT", "macro_rate_impact": "TEXT"
+                "macro_actual_data": "TEXT", "macro_forecast_data": "TEXT", "macro_rate_impact": "TEXT",
+                # TRUE once Discord accepted the alert. Used for repeat checks
+                # and so the trap detector only checks calls you actually saw.
+                "alert_sent": "BOOLEAN DEFAULT FALSE"
             }
             for column, col_type in columns_to_add.items():
                 cursor.execute(f"""
@@ -96,12 +100,31 @@ def is_headline_duplicate(cursor, headline):
             return True
     return False
 
-def is_event_duplicate(cursor, event_name):
+def is_event_duplicate(cursor, event_name, direction=None):
+    """
+    Same story already covered in the last COOLDOWN_HOURS?
+    - exact event name (any saved event), as before, or
+    - a near-identical name on an alert that was actually SENT in the same
+      Nifty direction. Gemini often names one story two ways
+      ("RBI Holds Repo Rate" / "RBI Policy: Repo Rate Unchanged"), which used
+      to slip through and post twice.
+    """
+    since = datetime.now() - timedelta(hours=COOLDOWN_HOURS)
     cursor.execute(
-        "SELECT timestamp FROM events WHERE event = %s AND timestamp > %s LIMIT 1",
-        (event_name, datetime.now() - timedelta(hours=COOLDOWN_HOURS))
+        "SELECT 1 FROM events WHERE event = %s AND timestamp > %s LIMIT 1",
+        (event_name, since)
     )
-    return cursor.fetchone() is not None
+    if cursor.fetchone() is not None:
+        return True
+    cursor.execute(
+        "SELECT event, nifty_direction FROM events WHERE alert_sent = TRUE AND timestamp > %s",
+        (since,)
+    )
+    direction = (direction or "").upper()
+    for old_name, old_dir in cursor.fetchall():
+        if (old_dir or "").upper() == direction and alert_store.names_match(event_name, old_name):
+            return True
+    return False
 
 def is_worth_analyzing(headline):
     headline_lower = headline.lower()
@@ -139,6 +162,7 @@ def cleanup_database(conn, cursor):
         print(f"Database cleanup failed: {e}")
 
 def save_to_database(conn, cursor, headline, data, nifty_spot, banknifty_spot, vix_level, target_spot):
+    """Saves the event and returns its id."""
     cursor.execute('''
         INSERT INTO events (
             headline, event, event_type, impact_score, confidence, timestamp, reasoning,
@@ -147,6 +171,7 @@ def save_to_database(conn, cursor, headline, data, nifty_spot, banknifty_spot, v
             event_region, nifty_direction, macro_actual_data, macro_forecast_data, macro_rate_impact
         )
         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        RETURNING id
     ''', (
         headline,
         data.get("event", "Unknown"),
@@ -171,7 +196,19 @@ def save_to_database(conn, cursor, headline, data, nifty_spot, banknifty_spot, v
         data.get("macro_forecast_data", "N/A"),
         data.get("macro_rate_impact", "N/A")
     ))
+    row = cursor.fetchone()
     conn.commit()
+    return row[0] if row else None
+
+def mark_alert_sent(conn, cursor, event_id):
+    if event_id is None:
+        return
+    try:
+        cursor.execute("UPDATE events SET alert_sent = TRUE WHERE id = %s", (event_id,))
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        print(f"Could not flag alert as sent: {e}")
 
 def send_discord_alert(headline, data, nifty_spot, banknifty_spot, vix_level, target_spot):
     nifty_dir  = data.get('nifty_direction', 'NEUTRAL').upper()
@@ -307,10 +344,12 @@ def send_discord_alert(headline, data, nifty_spot, banknifty_spot, vix_level, ta
     try:
         r = requests.post(target_webhook, json={"embeds": [embed]}, timeout=10)
         print(f"Alert sent: {event_name} → {region} | HTTP {r.status_code}")
-        if r.status_code not in (200, 204):
-            print(f"Discord error body: {r.text}")
+        if r.status_code in (200, 204):
+            return True
+        print(f"Discord error body: {r.text}")
     except Exception as exc:
         print(f"Failed to send alert: {exc}")
+    return False
 
 
 def main():
@@ -352,11 +391,12 @@ def main():
                     continue
 
                 target_spot  = get_target_price(item.get("target_ticker", "NONE"))
-                is_duplicate = is_event_duplicate(cursor, item.get("event", "Unknown"))
+                is_duplicate = is_event_duplicate(cursor, item.get("event", "Unknown"),
+                                                  item.get("nifty_direction"))
 
                 # Save to DB — isolated try/except so one failure doesn't kill the batch
                 try:
-                    save_to_database(conn, cursor, headline, item,
+                    event_id = save_to_database(conn, cursor, headline, item,
                                      nifty_spot, banknifty_spot, vix_level, target_spot)
                 except Exception as db_err:
                     print(f"DB save failed for '{headline[:60]}': {db_err}")
@@ -374,7 +414,8 @@ def main():
                     continue
 
                 print(f"Sending alert for: {headline[:60]}...")
-                send_discord_alert(headline, item, nifty_spot, banknifty_spot, vix_level, target_spot)
+                if send_discord_alert(headline, item, nifty_spot, banknifty_spot, vix_level, target_spot):
+                    mark_alert_sent(conn, cursor, event_id)
                 time.sleep(2)
 
     except Exception as e:

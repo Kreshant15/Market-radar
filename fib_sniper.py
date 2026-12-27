@@ -6,6 +6,7 @@ import pandas as pd
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
+import alert_store
 
 load_dotenv()
 DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK_INTRADAY")
@@ -16,18 +17,36 @@ DB_URL          = os.getenv("DATABASE_URL")
 # "hours_per_day" sizes the swing lookback window correctly — an Indian index
 # only accumulates ~6.25 trading hours/day, crypto trades a full 24, and gold
 # futures trade close to 23 (with a short daily break).
+# "group": instruments that move almost tick-for-tick share one group, so a
+# Golden Pocket on Nifty and the same one on Sensex become ONE alert (the
+# first instrument listed in the group is the one the alert is written for).
 WATCHLIST = [
-    {"ticker": "^NSEI",    "name": "Nifty 50",  "currency": "₹", "market": "INDIA",  "hours_per_day": 6.25},
-    {"ticker": "^NSEBANK", "name": "Bank Nifty", "currency": "₹", "market": "INDIA",  "hours_per_day": 6.25},
-    {"ticker": "^BSESN",   "name": "Sensex",     "currency": "₹", "market": "INDIA",  "hours_per_day": 6.25},
-    {"ticker": "GC=F",     "name": "Gold",       "currency": "$", "market": "GLOBAL", "hours_per_day": 23},
-    {"ticker": "BTC-USD",  "name": "Bitcoin",    "currency": "$", "market": "GLOBAL", "hours_per_day": 24},
-    {"ticker": "ETH-USD",  "name": "Ethereum",   "currency": "$", "market": "GLOBAL", "hours_per_day": 24},
+    {"ticker": "^NSEI",    "name": "Nifty 50",  "currency": "₹", "market": "INDIA",  "hours_per_day": 6.25, "group": "INDIA_BROAD"},
+    {"ticker": "^NSEBANK", "name": "Bank Nifty", "currency": "₹", "market": "INDIA",  "hours_per_day": 6.25, "group": "BANKNIFTY"},
+    {"ticker": "^BSESN",   "name": "Sensex",     "currency": "₹", "market": "INDIA",  "hours_per_day": 6.25, "group": "INDIA_BROAD"},
+    {"ticker": "GC=F",     "name": "Gold",       "currency": "$", "market": "GLOBAL", "hours_per_day": 23,   "group": "GOLD"},
+    {"ticker": "BTC-USD",  "name": "Bitcoin",    "currency": "$", "market": "GLOBAL", "hours_per_day": 24,   "group": "BTC"},
+    {"ticker": "ETH-USD",  "name": "Ethereum",   "currency": "$", "market": "GLOBAL", "hours_per_day": 24,   "group": "ETH"},
 ]
 
-TIMEFRAMES    = ["5m", "15m"]
+# Higher timeframe first: when 5m and 15m show the same pocket, the 15m one is
+# the alert and the 5m one is listed as confirmation.
+TIMEFRAMES    = ["15m", "5m"]
 EMA_PERIOD    = 200
-COOLDOWN_MINS = 60
+
+# Repeat control:
+# - COOLDOWN_MINS: no second alert in the same direction for the same group.
+# - ZONE_MEMORY_HOURS: after the cooldown, the SAME pocket (zones overlap) still
+#   stays quiet for this long. Price often sits in one pocket for hours; that
+#   used to mean a fresh alert every hour for the same idea.
+COOLDOWN_MINS     = 60
+ZONE_MEMORY_HOURS = 6
+
+# Scorecard: how long an alert stays "live" before it counts as EXPIRED,
+# measured in 5-minute trading bars (so an Indian alert at 3 PM keeps running
+# into the next session instead of expiring overnight).
+SCORE_MAX_BARS = {"5m": 48, "15m": 96}    # ≈ 4 and 8 trading hours
+SCORE_HARD_CAP_DAYS = 7
 
 # A candle counts as "stale" when the newest CLOSED bar ended longer ago than
 # this many intervals (with a 20-minute floor so a slightly delayed Yahoo feed
@@ -77,34 +96,18 @@ def is_stale(df, interval, now_utc=None):
     max_age   = pd.Timedelta(minutes=max(minutes * STALE_INTERVALS, STALE_FLOOR_MINUTES))
     return (now_utc - bar_end) > max_age
 
-def was_recently_alerted(cursor, cooldown_key, direction):
-    cutoff = datetime.now() - timedelta(minutes=COOLDOWN_MINS)
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS fib_alerts (
-            id SERIAL PRIMARY KEY,
-            ticker TEXT,
-            direction TEXT,
-            timestamp TIMESTAMP DEFAULT NOW()
-        )
-    """)
-    cursor.execute(
-        "SELECT 1 FROM fib_alerts WHERE ticker = %s AND direction = %s AND timestamp > %s",
-        (cooldown_key, direction, cutoff)
-    )
-    return cursor.fetchone() is not None
-
-def log_alert(conn, cursor, cooldown_key, direction):
-    cursor.execute(
-        "INSERT INTO fib_alerts (ticker, direction) VALUES (%s, %s)",
-        (cooldown_key, direction)
-    )
-    cursor.execute("""
-        DELETE FROM fib_alerts WHERE id IN (
-            SELECT id FROM fib_alerts WHERE ticker = %s
-            ORDER BY timestamp DESC OFFSET 50
-        )
-    """, (cooldown_key,))
-    conn.commit()
+def is_repeat(cursor, group_key, direction, zone_low, zone_high):
+    """True when this group already got this alert recently (see COOLDOWN_MINS / ZONE_MEMORY_HOURS)."""
+    now = datetime.now(alert_store.UTC)
+    for created_at, z_low, z_high in alert_store.recent_alerts(
+            cursor, "fib", group_key, direction, ZONE_MEMORY_HOURS * 60):
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=alert_store.UTC)
+        if now - created_at < timedelta(minutes=COOLDOWN_MINS):
+            return True
+        if alert_store.zones_overlap(zone_low, zone_high, z_low, z_high):
+            return True
+    return False
 
 def detect_smc_metrics(df, direction, swing_high, swing_low):
     """
@@ -192,6 +195,7 @@ def calculate_setup(ticker, interval, hours_per_day):
             if fib_680 <= low <= fib_618:
                 fvg, sweep, bos = detect_smc_metrics(df, "BULLISH", swing_high, swing_low)
                 setup = {
+                    "signal_time": df.index[-1] + pd.Timedelta(minutes=interval_minutes(interval)),
                     "direction":   "BULLISH",
                     "action":      "Buy the Dip",
                     "color":       5763719,
@@ -214,6 +218,7 @@ def calculate_setup(ticker, interval, hours_per_day):
             if fib_618 <= high <= fib_680:
                 fvg, sweep, bos = detect_smc_metrics(df, "BEARISH", swing_high, swing_low)
                 setup = {
+                    "signal_time": df.index[-1] + pd.Timedelta(minutes=interval_minutes(interval)),
                     "direction":   "BEARISH",
                     "action":      "Sell the Rally",
                     "color":       15548997,
@@ -235,13 +240,15 @@ def calculate_setup(ticker, interval, hours_per_day):
         print(f"Fib calc error ({ticker}, {interval}): {e}")
         return None
 
-def send_alert(item, setup, interval):
-    c  = item["currency"]
-    now_ist = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")
-
+def target_for(setup):
     entry_mid = (setup["zone_low"] + setup["zone_high"]) / 2
     sl_dist   = abs(entry_mid - setup["sl"])
-    target    = entry_mid + (sl_dist * 2) if setup["direction"] == "BULLISH" else entry_mid - (sl_dist * 2)
+    return entry_mid + (sl_dist * 2) if setup["direction"] == "BULLISH" else entry_mid - (sl_dist * 2)
+
+def send_alert(item, setup, interval, confirmations=None):
+    c  = item["currency"]
+    now_ist = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")
+    target  = target_for(setup)
 
     embed = {
         "title":       f"🎯 Fib Sniper · {item['name']} ({interval})",
@@ -261,6 +268,14 @@ def send_alert(item, setup, interval):
         ],
         "footer": {"text": f"Bade Sahab · Fib Sniper · {now_ist}"}
     }
+    if confirmations:
+        # Same idea seen on another timeframe or a sister index — shown here
+        # instead of as a second alert.
+        embed["fields"].insert(3, {
+            "name": "✅ Also Showing On",
+            "value": " · ".join(confirmations),
+            "inline": False,
+        })
 
     try:
         r = requests.post(DISCORD_WEBHOOK, json={"embeds": [embed]}, timeout=10)
@@ -298,20 +313,46 @@ def main():
         print("No setups this run — DB connection skipped.")
         return
 
+    # One alert per (group, direction). The first hit is the best one because
+    # WATCHLIST lists each group's lead instrument first and TIMEFRAMES lists
+    # 15m before 5m; everything else in the bucket is a confirmation.
+    buckets = {}
+    for item, interval, setup in hits:
+        key = (item.get("group", item["ticker"]), setup["direction"])
+        buckets.setdefault(key, []).append((item, interval, setup))
+
     conn   = psycopg2.connect(DB_URL)
     cursor = conn.cursor()
+    alert_store.ensure_alert_log(cursor)
+    conn.commit()
 
-    for item, interval, setup in hits:
-        ticker       = item["ticker"]
-        cooldown_key = f"{ticker}_{interval}"
+    for (group_key, direction), bucket in buckets.items():
+        item, interval, setup = bucket[0]
+        confirmations = [f"{i['name']} {tf}" for i, tf, _ in bucket[1:]]
 
-        if was_recently_alerted(cursor, cooldown_key, setup["direction"]):
-            print(f"{item['name']} ({interval}): {setup['direction']} Golden Pocket active but cooldown in effect.")
+        if is_repeat(cursor, group_key, direction, setup["zone_low"], setup["zone_high"]):
+            print(f"{item['name']} ({interval}): {direction} Golden Pocket already alerted recently — skipped.")
             continue
-        # Only start the cooldown when Discord actually accepted the alert,
-        # otherwise a failed post would silence the setup for an hour.
-        if send_alert(item, setup, interval):
-            log_alert(conn, cursor, cooldown_key, setup["direction"])
+
+        # Only remember the alert when Discord actually accepted it, otherwise
+        # a failed post would silence the setup.
+        if send_alert(item, setup, interval, confirmations):
+            signal_time = setup["signal_time"].to_pydatetime()
+            try:
+                alert_store.record_alert(
+                    conn, cursor,
+                    source="fib", signal=f"fib_{interval}", group_key=group_key,
+                    ticker=item["ticker"], name=item["name"], direction=direction,
+                    entry=setup["spot"], target=target_for(setup), stop=setup["sl"],
+                    zone_low=setup["zone_low"], zone_high=setup["zone_high"],
+                    signal_time=signal_time,
+                    max_bars=SCORE_MAX_BARS.get(interval, 48),
+                    expires_at=signal_time + timedelta(days=SCORE_HARD_CAP_DAYS),
+                    note=("also: " + ", ".join(confirmations)) if confirmations else None,
+                )
+            except Exception as e:
+                conn.rollback()
+                print(f"Could not record alert for scorecard: {e}")
 
     cursor.close()
     conn.close()
