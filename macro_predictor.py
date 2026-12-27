@@ -1,5 +1,7 @@
 import os
+import sys
 import json
+import time
 import feedparser
 import psycopg2
 import requests
@@ -34,18 +36,60 @@ class MacroReport(BaseModel):
     events:             list[MacroEvent]
 
 # ── DEDUP ─────────────────────────────────────────────────────────────────────
-def get_db():
-    conn   = psycopg2.connect(DB_URL)
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS macro_alerts (
-            id         SERIAL PRIMARY KEY,
-            event_name TEXT,
-            timestamp  TIMESTAMP DEFAULT NOW()
-        )
-    """)
-    conn.commit()
-    return conn, cursor
+# Neon closes a connection that sits idle for a few minutes, and the Gemini call
+# can take several minutes. So the radar only opens the database AFTER Gemini
+# has answered, keeps the connection short, and reconnects once if Neon drops
+# it mid-run.
+DB_CONNECT_ATTEMPTS = 3
+DB_RETRY_WAIT_SECS  = [5, 15]
+
+class MacroDB:
+    def __init__(self):
+        self.conn   = None
+        self.cursor = None
+
+    def connect(self):
+        """Open a fresh connection. Returns True when the database is usable."""
+        self.close()
+        for attempt in range(DB_CONNECT_ATTEMPTS):
+            try:
+                self.conn   = psycopg2.connect(DB_URL, connect_timeout=20)
+                self.cursor = self.conn.cursor()
+                self.cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS macro_alerts (
+                        id         SERIAL PRIMARY KEY,
+                        event_name TEXT,
+                        timestamp  TIMESTAMP DEFAULT NOW()
+                    )
+                """)
+                self.conn.commit()
+                return True
+            except psycopg2.Error as e:
+                print(f"Database connect failed (try {attempt + 1}/{DB_CONNECT_ATTEMPTS}): {e}")
+                self.close()
+                if attempt < len(DB_RETRY_WAIT_SECS):
+                    time.sleep(DB_RETRY_WAIT_SECS[attempt])
+        return False
+
+    def run(self, fn, *args):
+        """Run fn(conn, cursor, *args). If Neon dropped the connection,
+        reconnect once and try again."""
+        try:
+            return fn(self.conn, self.cursor, *args)
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
+            print(f"Database connection lost ({e}), reconnecting...")
+            if not self.connect():
+                raise
+            return fn(self.conn, self.cursor, *args)
+
+    def close(self):
+        for thing in (self.cursor, self.conn):
+            try:
+                if thing is not None:
+                    thing.close()
+            except Exception:
+                pass
+        self.conn = self.cursor = None
 
 # The radar looks 1–4 days ahead, so the same event shows up on several
 # daily runs, and Gemini names it a little differently each time
@@ -53,7 +97,7 @@ def get_db():
 # 4 days and match names loosely, so it's announced once, not every day.
 MACRO_MEMORY_HOURS = 96
 
-def was_recently_alerted(cursor, event_name):
+def was_recently_alerted(conn, cursor, event_name):
     cutoff = datetime.now() - timedelta(hours=MACRO_MEMORY_HOURS)
     cursor.execute(
         "SELECT event_name FROM macro_alerts WHERE timestamp > %s",
@@ -111,11 +155,13 @@ def next_expiry_dates(now_ist):
     return now_ist + timedelta(days=nse_days), now_ist + timedelta(days=bse_days)
 
 # ── GENERATE ──────────────────────────────────────────────────────────────────
+GEMINI_TIMEOUT_MS      = 100_000   # 100 seconds per try
+GEMINI_RETRY_WAIT_SECS = [5, 10]   # 3 tries in all, about 5 minutes at most
 def generate_macro_probabilities(headlines_text):
     if not headlines_text:
         return None
 
-    client  = genai.Client()
+    client  = genai.Client(http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS))
     now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
 
     # Figure out this week's expiry days for context.
@@ -150,20 +196,26 @@ def generate_macro_probabilities(headlines_text):
 "is right. Prefer spreads or exit before 2 PM.\n"
     )
 
-    try:
-        response = client.models.generate_content(
-            model="gemini-3.1-flash-lite",
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=MacroReport,
-                temperature=0.1,
-            ),
-        )
-        return json.loads(response.text)
-    except Exception as e:
-        print(f"Gemini error: {e}")
-        return None
+    # A hung Gemini call used to sit for 7+ minutes. Cap each try so the run
+    # finishes well inside the workflow's 10-minute limit.
+    for attempt, wait in enumerate(GEMINI_RETRY_WAIT_SECS + [None]):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.1-flash-lite",
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=MacroReport,
+                    temperature=0.1,
+                ),
+            )
+            return json.loads(response.text)
+        except Exception as e:
+            if wait is None:
+                print(f"Gemini error: {e}")
+                return None
+            print(f"Gemini try {attempt + 1} failed ({e}), retrying in {wait}s...")
+            time.sleep(wait)
 
 # ── SEND ──────────────────────────────────────────────────────────────────────
 def send_macro_alert(event):
@@ -242,43 +294,63 @@ def send_macro_alert(event):
 # ── MAIN ──────────────────────────────────────────────────────────────────────
 def main():
     print("Macro Advance Radar starting...")
-    conn, cursor = get_db()
 
     headlines = fetch_macro_previews()
     if not headlines:
         print("No macro headlines found.")
-        cursor.close(); conn.close()
         return
 
     report = generate_macro_probabilities(headlines)
     if not report:
         print("Gemini parse failed.")
-        cursor.close(); conn.close()
         return
 
     if not report.get("major_events_found"):
         print("No major macro events in next 1-4 days — staying silent.")
-        cursor.close(); conn.close()
         return
 
     events = report.get("events", [])
     print(f"Found {len(events)} events.")
+    if not events:
+        return
+
+    # Only now open the database, so the connection is fresh.
+    db = MacroDB()
+    if not db.connect():
+        # Without the memory table every run would re-announce the same
+        # events, so post nothing and fail the run loudly instead.
+        print("Database unavailable — no macro warnings posted this run.")
+        sys.exit(1)
 
     fired = 0
-    for event in events:
-        name = event.get("event_name", "Unknown")
-        if was_recently_alerted(cursor, name):
-            print(f"Skipped (already announced in the last {MACRO_MEMORY_HOURS}h): {name}")
-            continue
-        # Only remember it when Discord accepted it, so a failed post retries
-        # on the next run instead of being silenced for days.
-        if send_macro_alert(event):
-            log_macro_alert(conn, cursor, name)
-            fired += 1
+    db_errors = 0
+    try:
+        for event in events:
+            name = event.get("event_name", "Unknown")
+            try:
+                if db.run(was_recently_alerted, name):
+                    print(f"Skipped (already announced in the last {MACRO_MEMORY_HOURS}h): {name}")
+                    continue
+            except psycopg2.Error as e:
+                print(f"Couldn't check memory for '{name}', not posting it: {e}")
+                db_errors += 1
+                continue
+            # Only remember it when Discord accepted it, so a failed post retries
+            # on the next run instead of being silenced for days.
+            if send_macro_alert(event):
+                fired += 1
+                try:
+                    db.run(log_macro_alert, name)
+                except psycopg2.Error as e:
+                    print(f"Posted '{name}' but couldn't save it to memory: {e}")
+                    db_errors += 1
+    finally:
+        db.close()
 
     print(f"Sent {fired} new macro warnings.")
-    cursor.close()
-    conn.close()
+    if db_errors:
+        print(f"{db_errors} database error(s) this run.")
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()
